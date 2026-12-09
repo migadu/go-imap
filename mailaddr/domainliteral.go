@@ -35,8 +35,8 @@ func parseNetMailList(list string) ([]*mail.Address, error) {
 // prefix, a counter and ".invalid", prefix being text that occurs nowhere in list. It
 // returns which literal, as written, each stand-in replaces. ok is false when list has no
 // literal, or a "[" that is not a well-formed one: not after an "@", unterminated, empty,
-// or holding what is not dtext (white space, a quoted-pair, "["), which net/mail does
-// not take either. Brackets in comments and quoted strings are text.
+// or holding what is not dtext (white space, a quoted-pair, "[") or an "@", which net/mail
+// does not take either. Brackets in comments and quoted strings are text.
 func standInDomainLiterals(list string) (stood, prefix string, literals map[string]string, ok bool) {
 	prefix = "domain-literal-"
 	for strings.Contains(list, prefix) {
@@ -83,6 +83,9 @@ func standInDomainLiterals(list string) (stood, prefix string, literals map[stri
 // domainLiteralEnd returns the index of the "]" closing the domain literal opened at i,
 // or -1 if it is not one of at least one dtext (RFC 5322 §3.4.1: printable US-ASCII but
 // "[", "]" and "\"; RFC 6532 §3.2 adds UTF-8, which ParseList has validated) before it.
+// An "@" is dtext but not taken: an address's domain follows its last "@" (ParseList, and
+// backends that store "mailbox@host"), so one in the literal would move that split into
+// it, "node@relay"@[a@b] reading as mailbox "node@relay@[a" at host "b]".
 func domainLiteralEnd(s string, i int) int {
 	for j := i + 1; j < len(s); j++ {
 		switch c := s[j]; {
@@ -91,7 +94,7 @@ func domainLiteralEnd(s string, i int) int {
 				return -1
 			}
 			return j
-		case c >= 0x80, c >= '!' && c <= '~' && c != '[' && c != '\\':
+		case c >= 0x80, c >= '!' && c <= '~' && c != '[' && c != '\\' && c != '@':
 		default:
 			return -1
 		}
