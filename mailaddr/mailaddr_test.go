@@ -422,6 +422,8 @@ func FuzzParseList(f *testing.F) {
 		"user@example.com (na\x80me)", "<user (c\x80) @ example.com>", "team (na\x00me): a@example.com;",
 		"user@example.com (unterminated", "a@example.com, b@example.com (unclosed", "team: a@example.com; (unterminated",
 		`"user (team)"@example.com (unclosed`, "<@[hop(route]:user@example.com> (unclosed",
+		"user@[IPv6:2001:db8::1], b@[2001:db8::2] (B)", "<user (c) @ (c) [example.com]>", "user@[2001:db8::1].example",
+		"a@domain-literal-0.invalid, b@[::1]", "[192.0.2.1] <user@example.com>",
 	} {
 		f.Add(seed)
 	}

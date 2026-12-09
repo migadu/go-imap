@@ -58,12 +58,14 @@ func ParseListLenient(value string) ([]imap.Address, error) {
 // Every string is the decoded text. Whoever writes an ENVELOPE encodes it: imapserver's
 // encoder RFC 2047 encodes Name, and ExtractEnvelope does the same to a group's name.
 //
-// Besides what net/mail accepts, three things RFC 5322 allows and it rejects are parsed:
+// Besides what net/mail accepts, four things RFC 5322 allows and it rejects are parsed:
 // the group syntax itself, which it flattens (an empty group leaves nothing); an obsolete
 // source route in an angle-addr (section 4.4), whose hop domains may be internationalized
-// (RFC 6532 section 3.2); and comments or white space around the dot-atoms of an addr-spec
-// (section 3.4.1), "<user (c) @ (c) example.com>". A valid UTF-8, NUL-free value that
-// net/mail parses gives the addresses net/mail gives.
+// (RFC 6532 section 3.2); comments or white space around the dot-atoms of an addr-spec
+// (section 3.4.1), "<user (c) @ (c) example.com>"; and a domain literal of any dtext
+// (section 3.4.1), the host as written, where net/mail takes only some IP addresses and
+// which depends on the Go version ("[2001:db8::1]", "[IPv6:2001:db8::1]"). A valid UTF-8,
+// NUL-free value that net/mail parses gives the addresses net/mail gives.
 //
 // A value that is not well-formed group syntax (a nested or unterminated group, ";"
 // outside a group, a group without a name, a run that does not parse) is parsed as a
