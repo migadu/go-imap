@@ -8,9 +8,10 @@ import (
 )
 
 // parseAddressListRoutes parses an address list without group syntax (or one to be parsed
-// flat): as mail.ParseAddressList does, and failing that without its RFC 5322 §4.4
-// obs-routes ("<@hop1,@hop2:user@domain>"), and failing that without the CFWS inside its
-// addr-specs (stripAddressCFWS). net/mail rejects both. routes is nil when no address
+// flat): as mail.ParseAddressList does (parseNetMailList, which also takes every domain
+// literal), and failing that without its RFC 5322 §4.4 obs-routes
+// ("<@hop1,@hop2:user@domain>"), and failing that without the CFWS inside its addr-specs
+// (stripAddressCFWS). net/mail rejects both. routes is nil when no address
 // has a route; otherwise it has one entry per address, the route in canonical form (see
 // addressRoute) or "".
 //
@@ -20,17 +21,17 @@ import (
 // (parseAddressGroups hands group members and the runs between groups over that way).
 // If it is not, the addresses are still returned, without routes.
 func parseAddressListRoutes(list string) (addrs []*mail.Address, routes []string, err error) {
-	addrs, err = mail.ParseAddressList(list)
+	addrs, err = parseNetMailList(list)
 	aligned := false
 	if err != nil {
 		if stripped, found, ok := stripAddressRoutes(list); stripped != list {
 			list, routes, aligned = stripped, found, ok
-			addrs, err = mail.ParseAddressList(list)
+			addrs, err = parseNetMailList(list)
 		}
 	}
 	if err != nil {
 		if stripped, ok := stripAddressCFWS(list); ok {
-			addrs, err = mail.ParseAddressList(stripped)
+			addrs, err = parseNetMailList(stripped)
 		}
 	}
 	if err != nil || !aligned || len(routes) != len(addrs) {
