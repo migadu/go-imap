@@ -179,6 +179,49 @@ func TestParseListDomainLiterals(t *testing.T) {
 	}
 }
 
+// RFC 5322 §3.4.1: a domain literal is "[" dtext "]", its host as written, whatever its
+// dtext. net/mail takes only an IP address there, and which depends on the Go version:
+// Go 1.26 rejects one tagged "IPv6:" (RFC 5321 §4.1.3), Go 1.27 a bare IPv6 one. Either
+// rejection cost the header every address, not just that one.
+func TestParseListDomainLiteralForms(t *testing.T) {
+	runListCases(t, []listCase{
+		{"bare IPv4", "user@[192.0.2.1]", []imap.Address{addr("", "user", "[192.0.2.1]")}},
+		{"bare IPv6", "user@[2001:db8::1]", []imap.Address{addr("", "user", "[2001:db8::1]")}},
+		{"IPv6 tag", "user@[IPv6:2001:db8::1]", []imap.Address{addr("", "user", "[IPv6:2001:db8::1]")}},
+		{"other dtext", "user@[example.com]", []imap.Address{addr("", "user", "[example.com]")}},
+		{"internationalized dtext", "user@[bücher.example]", []imap.Address{addr("", "user", "[bücher.example]")}},
+		{"display name", "Real Name <user@[IPv6:2001:db8::1]>", []imap.Address{addr("Real Name", "user", "[IPv6:2001:db8::1]")}},
+		{"trailing comment is the name", "user@[2001:db8::1] (Name)", []imap.Address{addr("Name", "user", "[2001:db8::1]")}},
+		{"every address of the list kept", "a@example.com, b@[2001:db8::1], c@[IPv6:2001:db8::2]", []imap.Address{
+			addr("", "a", "example.com"), addr("", "b", "[2001:db8::1]"), addr("", "c", "[IPv6:2001:db8::2]"),
+		}},
+		{"comments around the at-sign", "<user (c) @ (c) [2001:db8::1]>", []imap.Address{addr("", "user", "[2001:db8::1]")}},
+		{"group members", "team: a@[IPv6:2001:db8::1], b@[2001:db8::2];", []imap.Address{
+			group("team"), addr("", "a", "[IPv6:2001:db8::1]"), addr("", "b", "[2001:db8::2]"), groupEnd,
+		}},
+		{"route", "<@[IPv6:2001:db8::1]:user@[IPv6:2001:db8::2]>", []imap.Address{routed("@[IPv6:2001:db8::1]", "", "user", "[IPv6:2001:db8::2]")}},
+		{"a domain like the stand-in for a literal", "a@domain-literal-0.invalid, b@[2001:db8::1]", []imap.Address{
+			addr("", "a", "domain-literal-0.invalid"), addr("", "b", "[2001:db8::1]"),
+		}},
+	})
+	for _, value := range []string{
+		"user@[2001:db8::1",
+		"user@[]",
+		"user@[2001:db8 ::1]",
+		`user@[a\]b]`,
+		"user@[a[b]",
+		"user@[2001:db8::1].example",
+		"user@[2001:db8::1]x",
+		"[192.0.2.1] <user@example.com>",
+	} {
+		t.Run(value, func(t *testing.T) {
+			if got, err := mailaddr.ParseList(value); err == nil {
+				t.Errorf("ParseList(%q) = %+v, want an error", value, got)
+			}
+		})
+	}
+}
+
 // RFC 5322 §3.4.1: the dot-atoms of an addr-spec may have comments and folding white
 // space around them, which net/mail rejects. A list net/mail parses is unchanged, a
 // trailing comment still being the display name there.
