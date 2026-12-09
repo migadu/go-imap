@@ -222,6 +222,31 @@ func TestParseListDomainLiteralForms(t *testing.T) {
 	}
 }
 
+// An address's domain follows the last '@' of its address (ParseList, and backends
+// that store "mailbox@host" and split it again), so a domain literal holding an '@'
+// would move that split into the literal: "node@relay"@[a@b] would read as mailbox
+// "node@relay@[a" at host "b]". No Go version's net/mail takes such a literal either.
+func TestParseListDomainLiteralAtSign(t *testing.T) {
+	for _, value := range []string{
+		"user@[a@b]",
+		`"node@relay"@[a@b]`,
+		"user@[@]",
+		"Name <user@[IPv6:2001:db8::1@x]>",
+		"team: user@[a@b];",
+		"a@example.com, b@[a@b]",
+		"<user (c) @ (c) [a@b]>",
+	} {
+		t.Run(value, func(t *testing.T) {
+			if got, err := mailaddr.ParseList(value); err == nil {
+				t.Errorf("ParseList(%q) = %+v, want an error", value, got)
+			}
+			if got, err := mailaddr.ParseListLenient(value); err == nil {
+				t.Errorf("ParseListLenient(%q) = %+v, want an error", value, got)
+			}
+		})
+	}
+}
+
 // RFC 5322 §3.4.1: the dot-atoms of an addr-spec may have comments and folding white
 // space around them, which net/mail rejects. A list net/mail parses is unchanged, a
 // trailing comment still being the display name there.
@@ -406,8 +431,16 @@ func TestParseListDecodedNamesAreText(t *testing.T) {
 	})
 }
 
+// wholeHost reports whether host is a whole domain: not empty, without an '@', and a
+// domain literal only as a whole ("[...]"). Mailbox and host then split at the last '@'
+// of "mailbox@host" as ParseList split them.
+func wholeHost(host string) bool {
+	return host != "" && strings.IndexByte(host, '@') < 0 && strings.HasPrefix(host, "[") == strings.HasSuffix(host, "]")
+}
+
 // FuzzParseList: no input panics; lenient parsing preserves successful strict parses
-// of sanitized values and returns text; every entry is an address (mailbox and host), a group
+// of sanitized values and returns text; every entry is an address (mailbox and host, the
+// host a whole domain, so the address splits at its last '@'), a group
 // start (mailbox only) or a group end, with starts and ends paired and not nested; and a
 // value net/mail parses gives the addresses net/mail gives, in order, with its display
 // names when the value has no group.
@@ -423,7 +456,7 @@ func FuzzParseList(f *testing.F) {
 		"user@example.com (unterminated", "a@example.com, b@example.com (unclosed", "team: a@example.com; (unterminated",
 		`"user (team)"@example.com (unclosed`, "<@[hop(route]:user@example.com> (unclosed",
 		"user@[IPv6:2001:db8::1], b@[2001:db8::2] (B)", "<user (c) @ (c) [example.com]>", "user@[2001:db8::1].example",
-		"a@domain-literal-0.invalid, b@[::1]", "[192.0.2.1] <user@example.com>",
+		"a@domain-literal-0.invalid, b@[::1]", "[192.0.2.1] <user@example.com>", `"node@relay"@[a@b]`, "user@[a@b]",
 	} {
 		f.Add(seed)
 	}
@@ -466,7 +499,7 @@ func FuzzParseList(f *testing.F) {
 				}
 				inLenientGroup = false
 			default:
-				if e.Mailbox == "" || e.Host == "" {
+				if e.Mailbox == "" || !wholeHost(e.Host) {
 					t.Fatalf("ParseListLenient(%q): incomplete address %+v", value, e)
 				}
 			}
@@ -497,7 +530,7 @@ func FuzzParseList(f *testing.F) {
 				}
 				inGroup = false
 			default:
-				if e.Mailbox == "" || e.Host == "" {
+				if e.Mailbox == "" || !wholeHost(e.Host) {
 					t.Fatalf("ParseList(%q): entry %+v is neither an address nor a group marker", value, e)
 				}
 				flat = append(flat, e)
