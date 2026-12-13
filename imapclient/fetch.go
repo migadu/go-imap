@@ -1852,6 +1852,16 @@ func readBodyFldParam(dec *imapwire.Decoder, options *Options) (map[string]strin
 	)
 	err := dec.ExpectNList(func() error {
 		var s string
+		if k != "" && dec.Atom(&s) {
+			// mail.ru can send ("boundary" NIL). Drop just that pair so
+			// the rest of the FETCH survives. A quoted "" is still a value.
+			// See emersion/go-imap#803.
+			if !dec.Expect(imapwire.EqualFoldASCII(s, "NIL"), "parameter value") {
+				return dec.Err()
+			}
+			k = ""
+			return nil
+		}
 		if !dec.ExpectStringAllowStrayQuotes(&s) {
 			return dec.Err()
 		}
