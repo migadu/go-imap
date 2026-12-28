@@ -430,6 +430,12 @@ func (mbox *MailboxView) Fetch(ctx context.Context, w *imapserver.FetchWriter, n
 			break
 		}
 	}
+	for _, bs := range options.BinarySection {
+		if !bs.Peek {
+			markSeen = true
+			break
+		}
+	}
 
 	var err error
 	var flagsChanged bool
@@ -448,10 +454,12 @@ func (mbox *MailboxView) Fetch(ctx context.Context, w *imapserver.FetchWriter, n
 			return
 		}
 
-		if markSeen {
+		if _, seen := msg.flags[canonicalFlag(imap.FlagSeen)]; markSeen && !seen {
 			msg.flags[canonicalFlag(imap.FlagSeen)] = struct{}{}
+			mbox.highestModSeq++
+			msg.modSeq = mbox.highestModSeq
 			flagsChanged = true
-			mbox.Mailbox.tracker.QueueMessageFlags(seqNum, msg.uid, msg.flagList(), 0, nil)
+			mbox.Mailbox.tracker.QueueMessageFlags(seqNum, msg.uid, msg.flagList(), msg.modSeq, nil)
 		}
 
 		respWriter := w.CreateMessage(mbox.tracker.EncodeSeqNum(seqNum))
