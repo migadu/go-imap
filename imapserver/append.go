@@ -80,12 +80,7 @@ func (c *Conn) handleAppend(tag string, dec *imapwire.Decoder) error {
 	}
 	utf8 := dataExt == "UTF8"
 
-	appendLimit := int64(defaultAppendLimit)
-	if appendLimitSession, ok := c.session.(SessionAppendLimit); ok {
-		appendLimit = int64(appendLimitSession.AppendLimit())
-	}
-
-	// Check authentication state BEFORE accepting the literal.
+	// Check authentication before querying the user's limit or accepting the literal.
 	// For synchronizing literals, this prevents sending "+ Ready for literal data"
 	// to an unauthenticated client. For non-sync literals, the bytes are already
 	// on the wire and we must still drain them.
@@ -101,6 +96,10 @@ func (c *Conn) handleAppend(tag string, dec *imapwire.Decoder) error {
 		return newClientBugError("APPEND with a literal8 requires BINARY")
 	}
 
+	appendLimit := int64(defaultAppendLimit)
+	if appendLimitSession, ok := c.session.(SessionAppendLimit); ok {
+		appendLimit = int64(appendLimitSession.AppendLimit())
+	}
 	if lit.Size() > appendLimit {
 		// For LITERAL+ (non-synchronizing), the client has already sent the literal data.
 		// We must drain it from the stream before returning the error, otherwise it will
