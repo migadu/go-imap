@@ -30,6 +30,12 @@ func (c *Conn) handleList(dec *imapwire.Decoder) error {
 	}
 
 	c.commitCondStore()
+	// Only basic LIST uses an empty pattern for delimiter discovery.
+	// Extended LIST ignores empty patterns (RFC 5258 §3). If none
+	// remain, there is nothing to match.
+	if syntax.extended && len(pattern) == 0 {
+		return nil
+	}
 	w := &ListWriter{
 		conn:    c,
 		options: options,
@@ -348,7 +354,11 @@ func readListCmd(c *Conn, dec *imapwire.Decoder) (ref string, patterns []string,
 		return "", nil, options, syntax, dec.Err()
 	}
 
+	// A list containing "" has an element, even though it is ignored
+	// for matching. Only () is a syntax error.
+	var sawPattern bool
 	hasPatterns, err = dec.List(func() error {
+		sawPattern = true
 		pattern, err := readListMailbox(dec)
 		if err == nil && pattern != "" {
 			patterns = append(patterns, pattern)
@@ -357,7 +367,7 @@ func readListCmd(c *Conn, dec *imapwire.Decoder) (ref string, patterns []string,
 	})
 	if err != nil {
 		return "", nil, options, syntax, err
-	} else if hasPatterns && len(patterns) == 0 {
+	} else if hasPatterns && !sawPattern {
 		if optErr == nil {
 			optErr = newClientBugError("LIST-EXTENDED requires a non-empty parenthesized pattern list")
 		}
