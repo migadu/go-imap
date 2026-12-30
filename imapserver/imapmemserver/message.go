@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/emersion/go-message/textproto"
 	"github.com/migadu/go-imap"
 	"github.com/migadu/go-imap/imapserver"
+	"github.com/migadu/go-imap/internal"
 	"github.com/migadu/go-imap/internal/imapwire"
 )
 
@@ -35,7 +37,13 @@ type message struct {
 // The message bytes are immutable, so fetch can decode and write BINARY
 // sections one at a time instead of retaining a full body for every partial.
 func (msg *message) prepareBinary(options *imap.FetchOptions) ([]uint32, error) {
-	for _, bs := range options.BinarySection {
+	for i, bs := range options.BinarySection {
+		// Validation decodes the whole part, independent of the partial
+		// offset and PEEK. Reuse it for consecutive slices of the same
+		// immutable part without retaining any of its decoded bytes.
+		if i > 0 && slices.Equal(bs.Part, options.BinarySection[i-1].Part) {
+			continue
+		}
 		item := &imap.FetchItemBinarySectionSize{Part: bs.Part}
 		if _, err := imapserver.DecodeBinarySectionSize(bytes.NewReader(msg.buf), item); err != nil {
 			return nil, err
@@ -111,12 +119,18 @@ func (msg *message) fetch(ctx context.Context, w *imapserver.FetchResponseWriter
 		}
 	}
 
-	for _, bs := range options.BinarySection {
-		buf, err := imapserver.DecodeBinarySection(bytes.NewReader(msg.buf), bs)
-		if err != nil {
-			return err
+	// Retain only the current decoded part. Consecutive partials can
+	// share its bytes while keeping their own offsets and literal types.
+	var part []byte
+	for i, bs := range options.BinarySection {
+		if i == 0 || !slices.Equal(bs.Part, options.BinarySection[i-1].Part) {
+			whole := &imap.FetchItemBinarySection{Part: bs.Part}
+			part, err = imapserver.DecodeBinarySection(bytes.NewReader(msg.buf), whole)
+			if err != nil {
+				return err
+			}
 		}
-		if err := w.WriteBinarySectionBytes(bs, buf); err != nil {
+		if err := w.WriteBinarySectionBytes(bs, internal.ExtractPartial(part, bs.Partial)); err != nil {
 			return err
 		}
 	}

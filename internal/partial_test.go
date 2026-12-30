@@ -1,4 +1,4 @@
-package imapserver
+package internal
 
 import (
 	"testing"
@@ -19,7 +19,7 @@ func TestExtractPartialOverflow(t *testing.T) {
 		{"clamped", imap.SectionPartial{Offset: 6, Size: 100}, "world"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := string(extractPartial(b, &tc.partial)); got != tc.want {
+			if got := string(ExtractPartial(b, &tc.partial)); got != tc.want {
 				t.Errorf("got %q, want %q", got, tc.want)
 			}
 		})
