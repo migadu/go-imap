@@ -260,6 +260,9 @@ type Client struct {
 	// A reset leaves pendingCmds before its tagged response has been parsed.
 	// Keep its session-reset barrier until the resulting state has been published.
 	completingSessionReset *commandBase // guarded by mutex
+	// selectionSeq is the seq field of the last command sent which can change
+	// the selected mailbox, see isSelectionBarrier. Guarded by mutex.
+	selectionSeq uint64
 
 	// autoIdle is the IDLE command the client runs on its own account
 	// (Options.AutoIdle), if any; autoIdleTimer starts it, and
@@ -707,6 +710,15 @@ func (c *Client) awaitGreeting() {
 }
 
 func (c *Client) beginCommand(name string, cmd command) *commandEncoder {
+	return c.beginCommandIf(name, cmd, nil)
+}
+
+// beginCommandIf is like beginCommand, but only sends the command if check
+// returns nil. Otherwise, the command fails with the error check returned.
+//
+// check is called with Client.mutex held. No other command can be sent between
+// the call and the command. A nil check always passes.
+func (c *Client) beginCommandIf(name string, cmd command, check func() error) *commandEncoder {
 	// No command may be written before the greeting has been read. The greeting
 	// is what says which state the connection starts in -- OK for not
 	// authenticated, PREAUTH for already authenticated, BYE for refused -- so
@@ -731,7 +743,7 @@ func (c *Client) beginCommand(name string, cmd command) *commandEncoder {
 	holdsAutoIdle := false
 	if idle, ok := cmd.(*idleCommand); c.options.AutoIdle > 0 && (!ok || !idle.auto) {
 		if !c.autoIdleMutex.LockUntil(c.closeCh) {
-			return c.rejectedCommand(cmd)
+			return c.rejectedCommand(cmd, c.cancellationErr())
 		}
 		holdsAutoIdle = true
 		c.stopAutoIdleLocked()
@@ -741,7 +753,7 @@ func (c *Client) beginCommand(name string, cmd command) *commandEncoder {
 		if holdsAutoIdle {
 			c.autoIdleMutex.Unlock()
 		}
-		return c.rejectedCommand(cmd)
+		return c.rejectedCommand(cmd, c.cancellationErr())
 	}
 
 	c.mutex.Lock()
@@ -751,7 +763,17 @@ func (c *Client) beginCommand(name string, cmd command) *commandEncoder {
 		if holdsAutoIdle {
 			c.autoIdleMutex.Unlock()
 		}
-		return c.rejectedCommand(cmd)
+		return c.rejectedCommand(cmd, c.cancellationErr())
+	}
+	if check != nil {
+		if err := check(); err != nil {
+			c.mutex.Unlock()
+			c.encMutex.Unlock()
+			if holdsAutoIdle {
+				c.autoIdleMutex.Unlock()
+			}
+			return c.rejectedCommand(cmd, err)
+		}
 	}
 
 	c.cmdTag++
@@ -769,6 +791,9 @@ func (c *Client) beginCommand(name string, cmd command) *commandEncoder {
 	}
 
 	c.pendingCmds = append(c.pendingCmds, cmd)
+	if isSelectionBarrier(cmd) {
+		c.selectionSeq = baseCmd.seq
+	}
 	// The read goroutine may already be parked waiting for the next response,
 	// in which case it armed its deadline before this command existed. Retune
 	// it now: SetReadDeadline applies to a read that is already blocked.
@@ -804,13 +829,14 @@ func (c *Client) beginCommand(name string, cmd command) *commandEncoder {
 	return enc
 }
 
-// rejectedCommand creates a private failed command after cancellation. It never
-// enters pendingCmds and its encoder never touches the connection's writer.
-func (c *Client) rejectedCommand(cmd command) *commandEncoder {
+// rejectedCommand creates a private failed command, after cancellation or when
+// the command must not be sent. It never enters pendingCmds and its encoder
+// never touches the connection's writer.
+func (c *Client) rejectedCommand(cmd command, err error) *commandEncoder {
 	*cmd.base() = commandBase{done: make(chan struct{})}
-	c.completeCommand(cmd, c.cancellationErr())
+	c.completeCommand(cmd, err)
 	enc := imapwire.NewEncoder(bufio.NewWriter(io.Discard), imapwire.ConnSideClient)
-	enc.SetError(c.cancellationErr())
+	enc.SetError(err)
 	return &commandEncoder{Encoder: enc, client: c, cmd: cmd.base()}
 }
 
@@ -1412,7 +1438,8 @@ func (c *Client) readResponseTagged(tag, typ string) (startTLS *startTLSCommand,
 	// see #500 and #502
 	hasSP := c.dec.SP()
 
-	var code string
+	var code, text string
+	var responseTextRead bool
 	// See the matching comment in readResponseData: a code we cannot parse is
 	// skipped like one we do not recognise, rather than failing the connection.
 	var malformedCode bool
@@ -1500,6 +1527,30 @@ func (c *Client) readResponseTagged(tag, typ string) (startTLS *startTLSCommand,
 				// STORE + EXPUNGE
 				cmd.data = MoveData(data)
 			}
+		case "PERMANENTFLAGS": // RFC 9051 §7.1
+			flags, tailText, ok, err := readRespCodePermanentFlags(c.dec)
+			if err != nil {
+				return nil, fmt.Errorf("in resp-text: %w", err)
+			}
+			text, responseTextRead = tailText, true
+			if !ok {
+				code = ""
+				break
+			}
+			if flags == nil {
+				flags = []imap.Flag{}
+			}
+			if cmd, ok := cmd.(*SelectCommand); ok {
+				cmd.data.PermanentFlags = flags
+			} else if c.State() == imap.ConnStateSelected {
+				// The reply to a command sent before a pending SELECT is about
+				// the mailbox still selected, not the one being opened.
+				if err := c.deferSelectUpdate(c.activeSelectCmd(), false, func() error {
+					return c.updateMailbox(&UnilateralDataMailbox{PermanentFlags: flags})
+				}, nil); err != nil {
+					return nil, err
+				}
+			}
 		case "READ-ONLY", "READ-WRITE": // RFC 9051 §7.1
 			if !c.dec.NextByteIs(']') {
 				malformedCode = true
@@ -1530,17 +1581,18 @@ func (c *Client) readResponseTagged(tag, typ string) (startTLS *startTLSCommand,
 				c.dec.DiscardUntilByte(']')
 			}
 		}
-		if malformedCode {
-			c.dec.DiscardUntilByte(']')
-			code = ""
+		if !responseTextRead {
+			if malformedCode {
+				c.dec.DiscardUntilByte(']')
+				code = ""
+			}
+			if !c.dec.ExpectSpecial(']') {
+				return nil, fmt.Errorf("in resp-text: %w", c.dec.Err())
+			}
+			hasSP = c.dec.SP()
 		}
-		if !c.dec.ExpectSpecial(']') {
-			return nil, fmt.Errorf("in resp-text: %w", c.dec.Err())
-		}
-		hasSP = c.dec.SP()
 	}
-	var text string
-	if hasSP && !c.dec.ExpectText(&text) {
+	if !responseTextRead && hasSP && !c.dec.ExpectText(&text) {
 		return nil, fmt.Errorf("in resp-text: %w", c.dec.Err())
 	}
 
@@ -2126,7 +2178,8 @@ func (ce *commandEncoder) flush() {
 		ce.Encoder = nil
 		return
 	}
-	if err := ce.Encoder.CRLF(); err != nil {
+	// A rejected command isn't sent: its error says nothing about the connection.
+	if err := ce.Encoder.CRLF(); err != nil && ce.locked {
 		// TODO: consider stashing the error in Client to return it in future
 		// calls
 		ce.client.closeWithError(err)

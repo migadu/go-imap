@@ -80,6 +80,9 @@ type Session interface {
 	// point. Pending updates must stay queued when they cannot be delivered, so
 	// that the client's sequence-number view stays consistent.
 	//
+	// Poll is also called before UID FETCH, to announce new messages. FETCH
+	// responses must not be written then: see UpdateWriter.FetchAllowed.
+	//
 	// With the NOTIFY extension (RFC 5465) in use, the library does not call
 	// Poll at all when the client's watch disables message events for the
 	// selected mailbox (a watch without a SELECTED specifier, or NOTIFY NONE);
@@ -102,6 +105,15 @@ type Session interface {
 	Expunge(ctx context.Context, w *ExpungeWriter, uids *imap.UIDSet) error
 	Search(ctx context.Context, kind NumKind, criteria *imap.SearchCriteria, options *imap.SearchOptions) (*imap.SearchData, error)
 	Sort(ctx context.Context, kind NumKind, sortCriteria []imap.SortCriterion, charset string, searchCriteria *imap.SearchCriteria, options *imap.SortOptions) (*imap.SortData, error)
+	// Fetch writes the requested data items of each message.
+	//
+	// A BODY or BINARY section without Peek implicitly sets \Seen. The library
+	// sets Peek on every section after EXAMINE, and after a READ-ONLY SELECT
+	// without PermanentFlags. After a READ-ONLY SELECT with any PermanentFlags it
+	// does not, so the backend must decide whether \Seen in particular may be
+	// set, as in Store. When it sets \Seen, it should include the new FLAGS and
+	// MODSEQ in the FETCH response itself: an update queued on a SessionTracker
+	// is a notification, which NOTIFY (RFC 5465) can filter out.
 	Fetch(ctx context.Context, w *FetchWriter, numSet imap.NumSet, options *imap.FetchOptions) error
 	// Store alters message flags. The backend must enforce per-flag rights for
 	// every operation, including removals implied by FLAGS replacement. STORE

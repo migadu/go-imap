@@ -1150,6 +1150,22 @@ func (c *Conn) poll(cmd string) error {
 	return c.session.Poll(c.ctx, w, allowExpunge)
 }
 
+// announceMessages reports pending new messages before UID FETCH runs. A UID can
+// name a message the client has not been told about, which has no sequence
+// number to put in the response yet (RFC 9051 §7.4.1).
+//
+// Flag changes stay pending until the command has completed: a client would
+// take the FETCH response for one as the answer to its UID FETCH. EXPUNGE is
+// allowed, since the arguments of a UID command are not sequence numbers.
+func (c *Conn) announceMessages() error {
+	// See poll.
+	if !c.notifySelectedMessageEventsEnabled() {
+		return nil
+	}
+	w := &UpdateWriter{conn: c, allowExpunge: true, holdFetch: true}
+	return c.session.Poll(c.ctx, w, true)
+}
+
 // useQuotedUTF8 reports whether IMAP strings and mailbox names should be
 // encoded and decoded as UTF-8 (RFC 9051 Net-Unicode) rather than the
 // Modified UTF-7 of IMAP4rev1.
@@ -1383,6 +1399,7 @@ func (c *Conn) notifySelectedMessageEventsEnabled() bool {
 type UpdateWriter struct {
 	conn         *Conn
 	allowExpunge bool
+	holdFetch    bool // see FetchAllowed
 
 	// notify is set for writers handed to SessionNotify: expunge delivery is
 	// additionally gated on the command currently in progress (see
@@ -1410,6 +1427,21 @@ func (w *UpdateWriter) ExpungeAllowed() bool {
 		return w.conn.notifyExpungeAllowed()
 	}
 	return true
+}
+
+// FetchAllowed reports whether unsolicited FETCH responses, such as the ones
+// written by WriteMessageFlags, may be written in the current context.
+//
+// It returns false for the Session.Poll call which precedes UID FETCH. That call
+// is there to announce new messages. A FETCH response written by it would reach
+// the client ahead of the requested data and be mistaken for it, leaving the
+// client with a message without a body. The backend must keep such updates
+// pending: Poll is called again once the command has completed. EXPUNGE updates
+// written meanwhile change the sequence numbers of the ones kept.
+//
+// SessionTracker.Poll takes care of this for the updates queued on it.
+func (w *UpdateWriter) FetchAllowed() bool {
+	return !w.holdFetch
 }
 
 // FlagChangeAllowed reports whether unsolicited flag changes for the selected

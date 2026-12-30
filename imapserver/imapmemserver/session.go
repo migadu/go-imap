@@ -286,6 +286,9 @@ func (sess *UserSession) Poll(ctx context.Context, w *imapserver.UpdateWriter, a
 	if err := sess.mailbox.Poll(ctx, w, allowExpunge); err != nil {
 		return err
 	}
+	if !w.FetchAllowed() {
+		return nil // called again after the command
+	}
 	// This flush may have released the EXISTS a pending MessageNew fetch-att
 	// response was waiting for.
 	return sess.notifyPendingFetch(ctx, w)

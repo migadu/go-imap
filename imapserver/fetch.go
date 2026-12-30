@@ -206,6 +206,10 @@ func (c *Conn) handleFetch(dec *imapwire.Decoder, numKind NumKind) error {
 
 	if numKind == NumKindUID {
 		options.UID = true
+
+		if err := c.announceMessages(); err != nil {
+			return err
+		}
 	}
 
 	w := &FetchWriter{conn: c, options: writerOptions}
@@ -272,7 +276,9 @@ func handleFetchAtt(c *Conn, dec *imapwire.Decoder, attName string, options *ima
 		options.BodySection = append(options.BodySection, bs)
 	case "RFC822.PEEK": // obsolete, equivalent to BODY.PEEK[], used by Outlook
 		bs := &imap.FetchItemBodySection{Peek: true}
-		writerOptions.obsolete[bs] = attName
+		// PEEK only modifies the request: the response item is RFC822
+		// (RFC 1730 §9).
+		writerOptions.obsolete[bs] = "RFC822"
 		options.BodySection = append(options.BodySection, bs)
 	case "RFC822.HEADER": // equivalent to BODY.PEEK[HEADER]
 		bs := &imap.FetchItemBodySection{
@@ -591,6 +597,13 @@ func (w *FetchWriter) WriteMailboxFlags(flags []imap.Flag) error {
 }
 
 // CreateMessage writes a FETCH response for a message.
+//
+// seqNum is the message's sequence number as the client sees it, and must not
+// be zero. SessionTracker.EncodeSeqNum returns zero for a message the client
+// has not been told about; leave such a message out, as if it had arrived after
+// the command. New messages are announced before Session.Fetch is called for
+// UID FETCH, so this only concerns messages which arrive while the command
+// runs, or which NOTIFY (RFC 5465) keeps from being announced.
 //
 // FetchResponseWriter.Close must be called.
 func (cmd *FetchWriter) CreateMessage(seqNum uint32) *FetchResponseWriter {

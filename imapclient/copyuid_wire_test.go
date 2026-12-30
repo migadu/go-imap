@@ -54,6 +54,9 @@ func TestCopyUIDWireOrder(t *testing.T) {
 								fmt.Fprintf(serverConn, "%s %s [COPYUID%s] completed\r\n", tag, status, code)
 								continue
 							}
+							if strings.Contains(line, " UID SEARCH ") {
+								io.WriteString(serverConn, "* SEARCH 1 2 3 4\r\n")
+							}
 							io.WriteString(serverConn, tag+" OK completed\r\n")
 						}
 					}()

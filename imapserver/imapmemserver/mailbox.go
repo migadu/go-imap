@@ -306,8 +306,22 @@ func (mbox *Mailbox) firstUnseenSeqNumLocked() uint32 {
 	return 0
 }
 
+// systemFlags are the flags every mailbox supports. The wildcard permanent flag
+// only covers new keywords, so these are listed even when no message has them.
+var systemFlags = []imap.Flag{
+	imap.FlagSeen,
+	imap.FlagAnswered,
+	imap.FlagFlagged,
+	imap.FlagDeleted,
+	imap.FlagDraft,
+}
+
 func (mbox *Mailbox) flagsLocked() []imap.Flag {
 	m := make(map[imap.Flag]struct{})
+	for _, flag := range systemFlags {
+		// Messages store canonical flags too, so a used one is not repeated.
+		m[canonicalFlag(flag)] = struct{}{}
+	}
 	for _, msg := range mbox.l {
 		for flag := range msg.flags {
 			m[flag] = struct{}{}
@@ -467,22 +481,43 @@ func (mbox *MailboxView) Fetch(ctx context.Context, w *imapserver.FetchWriter, n
 			return
 		}
 
+		// The session has not been told about this message yet: it arrived
+		// after the poll preceding UID FETCH, or NOTIFY holds back its EXISTS.
+		// It has no sequence number, so it does not exist for this command, and
+		// \Seen must not be set on it either.
+		encSeqNum := mbox.tracker.EncodeSeqNum(seqNum)
+		if encSeqNum == 0 {
+			return
+		}
+
 		binarySizes, decodeErr := msg.prepareBinary(options)
 		if decodeErr != nil {
 			err = decodeErr
 			return
 		}
 
+		msgOptions := options
 		if _, seen := msg.flags[canonicalFlag(imap.FlagSeen)]; markSeen && !seen {
 			msg.flags[canonicalFlag(imap.FlagSeen)] = struct{}{}
 			mbox.highestModSeq++
 			msg.modSeq = mbox.highestModSeq
 			flagsChanged = true
+			// This session gets the update as well, although the response below
+			// already has it: an older change to the same message may still be
+			// queued, and the last one the client sees must be the latest.
 			mbox.Mailbox.tracker.QueueMessageFlags(seqNum, msg.uid, msg.flagList(), msg.modSeq, nil)
+
+			// The change is a result of this command, so report it in the
+			// response, which NOTIFY does not filter (RFC 9051 §6.4.5, RFC 7162
+			// §3.2.4). WriteModSeq drops MODSEQ for clients unaware of it.
+			withFlags := *options
+			withFlags.Flags = true
+			withFlags.ModSeq = true
+			msgOptions = &withFlags
 		}
 
-		respWriter := w.CreateMessage(mbox.tracker.EncodeSeqNum(seqNum))
-		err = msg.fetch(ctx, respWriter, options, binarySizes)
+		respWriter := w.CreateMessage(encSeqNum)
+		err = msg.fetch(ctx, respWriter, msgOptions, binarySizes)
 	})
 	if flagsChanged {
 		mbox.Mailbox.notifyEvent(evFlagChange)

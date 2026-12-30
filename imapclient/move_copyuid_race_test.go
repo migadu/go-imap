@@ -21,6 +21,13 @@ func TestMoveFallbackCopyUIDRoutingIsRaceFree(t *testing.T) {
 			return err
 		}
 		for range rounds {
+			searchTag, err := readSelectIsolation307Command(br)
+			if err != nil {
+				return err
+			}
+			if _, err = fmt.Fprintf(conn, "* SEARCH 1\r\n%s OK search\r\n", searchTag); err != nil {
+				return err
+			}
 			copyTag, err := readSelectIsolation307Command(br)
 			if err != nil {
 				return err

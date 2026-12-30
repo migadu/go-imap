@@ -149,7 +149,14 @@ func (c *Conn) handleSelect(tag string, dec *imapwire.Decoder, readOnly bool) (e
 	writeUIDValidity(enc.Encoder, data.UIDValidity)
 	writeUIDNext(enc.Encoder, data.UIDNext)
 	writeFlags(enc.Encoder, data.Flags)
-	writePermanentFlags(enc.Encoder, data.PermanentFlags)
+	permanentFlags := data.PermanentFlags
+	if readOnly {
+		// EXAMINE permits no change to the permanent state, per-user state
+		// included (RFC 9051 §6.3.3), whatever the backend would allow after
+		// SELECT. data belongs to the backend and is left alone.
+		permanentFlags = nil
+	}
+	writePermanentFlags(enc.Encoder, permanentFlags)
 	if data.List != nil {
 		// Write into the encoder this function already holds: opening a second
 		// one would deadlock on the non-reentrant encoder mutex.
