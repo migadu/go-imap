@@ -306,8 +306,22 @@ func (mbox *Mailbox) firstUnseenSeqNumLocked() uint32 {
 	return 0
 }
 
+// systemFlags are the flags every mailbox supports. The wildcard permanent flag
+// only covers new keywords, so these are listed even when no message has them.
+var systemFlags = []imap.Flag{
+	imap.FlagSeen,
+	imap.FlagAnswered,
+	imap.FlagFlagged,
+	imap.FlagDeleted,
+	imap.FlagDraft,
+}
+
 func (mbox *Mailbox) flagsLocked() []imap.Flag {
 	m := make(map[imap.Flag]struct{})
+	for _, flag := range systemFlags {
+		// Messages store canonical flags too, so a used one is not repeated.
+		m[canonicalFlag(flag)] = struct{}{}
+	}
 	for _, msg := range mbox.l {
 		for flag := range msg.flags {
 			m[flag] = struct{}{}
