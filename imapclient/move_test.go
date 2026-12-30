@@ -18,6 +18,13 @@ import (
 // support MOVE. INBOX is selected and contains a single message.
 func newMoveFallbackClient(t *testing.T) *imapclient.Client {
 	t.Helper()
+	return newMoveFallbackClientWrapped(t, func(sess imapserver.Session) imapserver.Session { return sess })
+}
+
+// newMoveFallbackClientWrapped is newMoveFallbackClient with a hook to alter
+// the server's session.
+func newMoveFallbackClientWrapped(t *testing.T, wrap func(imapserver.Session) imapserver.Session) *imapclient.Client {
+	t.Helper()
 	user := imapmemserver.NewUser(testUsername, testPassword)
 	for _, name := range []string{"INBOX", "Archive"} {
 		if err := user.Create(t.Context(), name, nil); err != nil {
@@ -29,7 +36,7 @@ func newMoveFallbackClient(t *testing.T) *imapclient.Client {
 
 	server := imapserver.New(&imapserver.Options{
 		NewSession: func(conn *imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
-			return memServer.NewSession(), nil, nil
+			return wrap(memServer.NewSession()), nil, nil
 		},
 		InsecureAuth: true,
 		Caps: imap.CapSet{
