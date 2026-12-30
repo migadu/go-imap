@@ -1739,8 +1739,8 @@ func (c *Client) readResponseData(typ string) error {
 						return true
 					}
 					if move, ok := cmd.(*MoveCommand); ok {
-						// The fallback is published as COPY before its STORE is
-						// assigned. Use the immutable command name to identify MOVE.
+						// The fallback receives COPYUID on the tagged COPY reply.
+						// Only native MOVE owns an untagged COPYUID.
 						return move.name == "MOVE" || move.name == "UID MOVE"
 					}
 					return false
