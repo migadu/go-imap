@@ -192,7 +192,10 @@ func (c *Conn) handleFetch(dec *imapwire.Decoder, numKind NumKind) error {
 
 	// FETCH must not implicitly set \Seen on a read-only selection. The
 	// obsolete RFC822 forms are already represented as body sections.
-	if c.selectedReadOnly {
+	// A READ-ONLY SELECT with private flags leaves the decision to the
+	// backend, as STORE does: the "s" right covers setting \Seen during
+	// FETCH BODY[...] (RFC 4314 §4).
+	if c.selectedReadOnly && !c.selectedPrivateStore {
 		for _, bs := range options.BodySection {
 			bs.Peek = true
 		}
