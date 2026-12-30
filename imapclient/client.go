@@ -1412,7 +1412,8 @@ func (c *Client) readResponseTagged(tag, typ string) (startTLS *startTLSCommand,
 	// see #500 and #502
 	hasSP := c.dec.SP()
 
-	var code string
+	var code, text string
+	var responseTextRead bool
 	// See the matching comment in readResponseData: a code we cannot parse is
 	// skipped like one we do not recognise, rather than failing the connection.
 	var malformedCode bool
@@ -1500,6 +1501,30 @@ func (c *Client) readResponseTagged(tag, typ string) (startTLS *startTLSCommand,
 				// STORE + EXPUNGE
 				cmd.data = MoveData(data)
 			}
+		case "PERMANENTFLAGS": // RFC 9051 §7.1
+			flags, tailText, ok, err := readRespCodePermanentFlags(c.dec)
+			if err != nil {
+				return nil, fmt.Errorf("in resp-text: %w", err)
+			}
+			text, responseTextRead = tailText, true
+			if !ok {
+				code = ""
+				break
+			}
+			if flags == nil {
+				flags = []imap.Flag{}
+			}
+			if cmd, ok := cmd.(*SelectCommand); ok {
+				cmd.data.PermanentFlags = flags
+			} else if c.State() == imap.ConnStateSelected {
+				// The reply to a command sent before a pending SELECT is about
+				// the mailbox still selected, not the one being opened.
+				if err := c.deferSelectUpdate(c.activeSelectCmd(), false, func() error {
+					return c.updateMailbox(&UnilateralDataMailbox{PermanentFlags: flags})
+				}, nil); err != nil {
+					return nil, err
+				}
+			}
 		case "READ-ONLY", "READ-WRITE": // RFC 9051 §7.1
 			if !c.dec.NextByteIs(']') {
 				malformedCode = true
@@ -1530,17 +1555,18 @@ func (c *Client) readResponseTagged(tag, typ string) (startTLS *startTLSCommand,
 				c.dec.DiscardUntilByte(']')
 			}
 		}
-		if malformedCode {
-			c.dec.DiscardUntilByte(']')
-			code = ""
+		if !responseTextRead {
+			if malformedCode {
+				c.dec.DiscardUntilByte(']')
+				code = ""
+			}
+			if !c.dec.ExpectSpecial(']') {
+				return nil, fmt.Errorf("in resp-text: %w", c.dec.Err())
+			}
+			hasSP = c.dec.SP()
 		}
-		if !c.dec.ExpectSpecial(']') {
-			return nil, fmt.Errorf("in resp-text: %w", c.dec.Err())
-		}
-		hasSP = c.dec.SP()
 	}
-	var text string
-	if hasSP && !c.dec.ExpectText(&text) {
+	if !responseTextRead && hasSP && !c.dec.ExpectText(&text) {
 		return nil, fmt.Errorf("in resp-text: %w", c.dec.Err())
 	}
 
