@@ -67,14 +67,23 @@ func TestReadOnlyFetchDoesNotSetSeen(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
 		examine, readOnly bool
+		private           bool
+		forcePeek         bool
 	}{
-		{"EXAMINE", true, false},
-		{"READ-ONLY SELECT", false, true},
-		{"READ-WRITE SELECT", false, false},
+		{"EXAMINE", true, false, false, true},
+		{"READ-ONLY SELECT", false, true, false, true},
+		{"READ-WRITE SELECT", false, false, false, false},
+		// A user with "s" but not "w" keeps a private \Seen, which FETCH
+		// BODY[...] sets (RFC 4314 §4). EXAMINE never changes it.
+		{"READ-ONLY SELECT with private flags", false, true, true, false},
+		{"EXAMINE with private flags", true, true, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sess := &readOnlyFetchSession{}
 			sess.selectData = &imap.SelectData{ReadOnly: tc.readOnly}
+			if tc.private {
+				sess.selectData.PermanentFlags = []imap.Flag{imap.FlagSeen}
+			}
 			c := newUnselectTestConn(t, sess)
 			if err := c.handleSelect("T1", argsDecoder(" INBOX"), tc.examine); err != nil {
 				t.Fatal(err)
@@ -88,12 +97,12 @@ func TestReadOnlyFetchDoesNotSetSeen(t *testing.T) {
 				t.Fatalf("unexpected FETCH options: %+v", opt)
 			}
 			for i, bs := range opt.BodySection {
-				if want := tc.examine || tc.readOnly || i == 4; bs.Peek != want {
+				if want := tc.forcePeek || i == 4; bs.Peek != want {
 					t.Errorf("BODY section %d: Peek=%v, want %v", i, bs.Peek, want)
 				}
 			}
 			for i, bs := range opt.BinarySection {
-				if want := tc.examine || tc.readOnly || i == 1; bs.Peek != want {
+				if want := tc.forcePeek || i == 1; bs.Peek != want {
 					t.Errorf("BINARY section %d: Peek=%v, want %v", i, bs.Peek, want)
 				}
 			}
