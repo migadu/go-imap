@@ -190,6 +190,17 @@ func (c *Conn) handleFetch(dec *imapwire.Decoder, numKind NumKind) error {
 	}
 	c.commitCondStore()
 
+	// FETCH must not implicitly set \Seen on a read-only selection. The
+	// obsolete RFC822 forms are already represented as body sections.
+	if c.selectedReadOnly {
+		for _, bs := range options.BodySection {
+			bs.Peek = true
+		}
+		for _, bs := range options.BinarySection {
+			bs.Peek = true
+		}
+	}
+
 	if numKind == NumKindUID {
 		options.UID = true
 	}
