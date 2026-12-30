@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/migadu/go-imap"
 	"github.com/migadu/go-imap/internal/imapnum"
@@ -67,6 +68,9 @@ type Decoder struct {
 	// Encoder.QuotedUTF8: ExpectMailbox then takes names verbatim instead of
 	// decoding modified UTF-7. Quoted strings accept 8-bit bytes either way.
 	QuotedUTF8 bool
+	// UTF8Accept selects the additional mailbox-name restrictions of RFC 6855
+	// section 3 on a server after ENABLE UTF8=ACCEPT.
+	UTF8Accept bool
 
 	r    *bufio.Reader
 	side ConnSide
@@ -1102,6 +1106,32 @@ func (dec *Decoder) ExpectNList(f func() error) error {
 	return dec.ExpectList(f)
 }
 
+// DecodeMailbox decodes a mailbox name or LIST pattern after the caller
+// has read the string. Leave INBOX canonicalization to ExpectMailbox.
+func (dec *Decoder) DecodeMailbox(name string) (string, error) {
+	if !dec.QuotedUTF8 {
+		return utf7.Decode(name)
+	}
+	// In UTF-8 mode '&' is ordinary mailbox text. A server must reject
+	// invalid UTF-8 and C1 controls (RFC 9051 §5.1 and RFC 5198 §2).
+	// Preserve the client's tolerance of existing server responses.
+	if dec.side != ConnSideServer {
+		return name, nil
+	}
+	if !utf8.ValidString(name) {
+		return "", errors.New("invalid UTF-8")
+	}
+	for _, r := range name {
+		if r >= 0x80 && r <= 0x9f {
+			return "", errors.New("invalid control character")
+		}
+		if dec.UTF8Accept && (r < 0x20 || r == 0x7f || r == '\u2028' || r == '\u2029') {
+			return "", errors.New("invalid UTF8=ACCEPT mailbox character")
+		}
+	}
+	return name, nil
+}
+
 func (dec *Decoder) ExpectMailbox(ptr *string) bool {
 	var name string
 	if !dec.ExpectAString(&name) {
@@ -1112,17 +1142,9 @@ func (dec *Decoder) ExpectMailbox(ptr *string) bool {
 		return true
 	}
 
-	// The mirror of Encoder.Mailbox: in UTF-8 mode the bytes on the wire are
-	// the name. Unescaping "&-" here would fold a mailbox genuinely called
-	// "A&-B" -- four ordinary characters to a conformant peer -- down to "A&B".
-	if dec.QuotedUTF8 {
-		*ptr = name
-		return true
-	}
-
-	name, err := utf7.Decode(name)
+	name, err := dec.DecodeMailbox(name)
 	if err != nil {
-		// A name that is not modified UTF-7 is a malformed command: the loop
+		// A malformed mailbox name is a syntax error: the command loop
 		// answers BAD for an expect error, NO [SERVERBUG] for anything else.
 		return dec.returnErr(&DecoderExpectError{
 			Message: fmt.Sprintf("invalid mailbox name: %v", err),

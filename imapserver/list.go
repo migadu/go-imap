@@ -7,7 +7,6 @@ import (
 	"github.com/migadu/go-imap"
 	"github.com/migadu/go-imap/internal"
 	"github.com/migadu/go-imap/internal/imapwire"
-	"github.com/migadu/go-imap/internal/utf7"
 )
 
 func (c *Conn) handleList(dec *imapwire.Decoder) error {
@@ -416,13 +415,7 @@ func readListMailbox(dec *imapwire.Decoder) (string, error) {
 		}
 	}
 
-	// Same rule as Decoder.ExpectMailbox: in UTF-8 mode the pattern is taken
-	// verbatim, since modified UTF-7 does not apply there and '&' is an
-	// ordinary character.
-	if dec.QuotedUTF8 {
-		return mailbox, nil
-	}
-	pattern, err := utf7.Decode(mailbox)
+	pattern, err := dec.DecodeMailbox(mailbox)
 	if err != nil {
 		// The client's syntax, as in Decoder.ExpectMailbox.
 		return "", &imapwire.DecoderExpectError{
