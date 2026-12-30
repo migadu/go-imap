@@ -496,16 +496,28 @@ func (mbox *MailboxView) Fetch(ctx context.Context, w *imapserver.FetchWriter, n
 			return
 		}
 
+		msgOptions := options
 		if _, seen := msg.flags[canonicalFlag(imap.FlagSeen)]; markSeen && !seen {
 			msg.flags[canonicalFlag(imap.FlagSeen)] = struct{}{}
 			mbox.highestModSeq++
 			msg.modSeq = mbox.highestModSeq
 			flagsChanged = true
+			// This session gets the update as well, although the response below
+			// already has it: an older change to the same message may still be
+			// queued, and the last one the client sees must be the latest.
 			mbox.Mailbox.tracker.QueueMessageFlags(seqNum, msg.uid, msg.flagList(), msg.modSeq, nil)
+
+			// The change is a result of this command, so report it in the
+			// response, which NOTIFY does not filter (RFC 9051 §6.4.5, RFC 7162
+			// §3.2.4). WriteModSeq drops MODSEQ for clients unaware of it.
+			withFlags := *options
+			withFlags.Flags = true
+			withFlags.ModSeq = true
+			msgOptions = &withFlags
 		}
 
 		respWriter := w.CreateMessage(encSeqNum)
-		err = msg.fetch(ctx, respWriter, options, binarySizes)
+		err = msg.fetch(ctx, respWriter, msgOptions, binarySizes)
 	})
 	if flagsChanged {
 		mbox.Mailbox.notifyEvent(evFlagChange)
