@@ -272,7 +272,9 @@ func handleFetchAtt(c *Conn, dec *imapwire.Decoder, attName string, options *ima
 		options.BodySection = append(options.BodySection, bs)
 	case "RFC822.PEEK": // obsolete, equivalent to BODY.PEEK[], used by Outlook
 		bs := &imap.FetchItemBodySection{Peek: true}
-		writerOptions.obsolete[bs] = attName
+		// PEEK only modifies the request: the response item is RFC822
+		// (RFC 1730 §9).
+		writerOptions.obsolete[bs] = "RFC822"
 		options.BodySection = append(options.BodySection, bs)
 	case "RFC822.HEADER": // equivalent to BODY.PEEK[HEADER]
 		bs := &imap.FetchItemBodySection{
