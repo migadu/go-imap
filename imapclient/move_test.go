@@ -1,7 +1,11 @@
 package imapclient_test
 
 import (
+	"bufio"
+	"errors"
+	"fmt"
 	"net"
+	"strings"
 	"testing"
 
 	"github.com/migadu/go-imap"
@@ -121,6 +125,56 @@ func TestMoveFallbackCopyError(t *testing.T) {
 			}
 			if n := moveMessageCount(t, client, "INBOX"); n != 1 {
 				t.Errorf("INBOX has %v messages, want 1", n)
+			}
+		})
+	}
+}
+
+// Do not expunge other messages marked for deletion when STORE fails.
+// After a rejected command the next command on the wire should be NOOP.
+func TestMoveFallbackStopsAfterError(t *testing.T) {
+	for _, fail := range []string{"COPY", "STORE"} {
+		t.Run(fail, func(t *testing.T) {
+			c, done := newSelectIsolation307Peer(t, "IMAP4rev1 UIDPLUS", nil, func(br *bufio.Reader, conn net.Conn) error {
+				var commands []string
+				for {
+					line, err := br.ReadString('\n')
+					if err != nil {
+						return err
+					}
+					fields := strings.Fields(line)
+					tag, op := fields[0], fields[1]
+					status := "OK"
+					if op == fail {
+						status = "NO"
+					}
+					if _, err := fmt.Fprintf(conn, "%s %s %s result\r\n", tag, status, op); err != nil {
+						return err
+					}
+					if op == "NOOP" {
+						break
+					}
+					commands = append(commands, op)
+				}
+				want := "COPY"
+				if fail == "STORE" {
+					want = "COPY STORE"
+				}
+				if strings.Join(commands, " ") != want {
+					return fmt.Errorf("got %v, want %s", commands, want)
+				}
+				return nil
+			})
+			_, err := c.Move(imap.SeqSetNum(1), "Archive").Wait()
+			var status *imap.Error
+			if !errors.As(err, &status) || status.Type != imap.StatusResponseTypeNo || status.Text != fail+" result" {
+				t.Fatalf("Move returned %v, want %s failure", err, fail)
+			}
+			if err := c.Noop().Wait(); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
