@@ -481,6 +481,15 @@ func (mbox *MailboxView) Fetch(ctx context.Context, w *imapserver.FetchWriter, n
 			return
 		}
 
+		// The session has not been told about this message yet: it arrived
+		// after the poll preceding UID FETCH, or NOTIFY holds back its EXISTS.
+		// It has no sequence number, so it does not exist for this command, and
+		// \Seen must not be set on it either.
+		encSeqNum := mbox.tracker.EncodeSeqNum(seqNum)
+		if encSeqNum == 0 {
+			return
+		}
+
 		binarySizes, decodeErr := msg.prepareBinary(options)
 		if decodeErr != nil {
 			err = decodeErr
@@ -495,7 +504,7 @@ func (mbox *MailboxView) Fetch(ctx context.Context, w *imapserver.FetchWriter, n
 			mbox.Mailbox.tracker.QueueMessageFlags(seqNum, msg.uid, msg.flagList(), msg.modSeq, nil)
 		}
 
-		respWriter := w.CreateMessage(mbox.tracker.EncodeSeqNum(seqNum))
+		respWriter := w.CreateMessage(encSeqNum)
 		err = msg.fetch(ctx, respWriter, options, binarySizes)
 	})
 	if flagsChanged {
