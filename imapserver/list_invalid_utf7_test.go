@@ -86,3 +86,15 @@ func TestMailboxUTF7NonZeroTrailingBitsIsBad(t *testing.T) {
 		})
 	}
 }
+
+// A malformed quoted name must never be applied to a different mailbox.
+// See emersion/go-imap#825.
+func TestInvalidQuotedMailboxEscape(t *testing.T) {
+	rc := newSearchRev2Conn(t, imap.CapSet{imap.CapIMAP4rev1: {}})
+	if _, tagged := rc.try(`CREATE "a\nb"`); !strings.Contains(tagged, " BAD ") {
+		t.Errorf("CREATE with invalid quoted escape: got %q, want BAD", tagged)
+	}
+	if resp := rc.do(`LIST "" "anb"`); strings.Contains(resp, "* LIST ") {
+		t.Errorf("invalid escape created a different mailbox: %q", resp)
+	}
+}
