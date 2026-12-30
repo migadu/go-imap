@@ -19,11 +19,16 @@ import (
 // StoreOptions.UnchangedSinceSet must be set to issue the always-fail probe
 // "UNCHANGEDSINCE 0", since a zero UnchangedSince alone means "no modifier".
 func (c *Client) Store(numSet imap.NumSet, store *imap.StoreFlags, options *imap.StoreOptions) *FetchCommand {
+	return c.store(numSet, store, options, nil)
+}
+
+// store is Store with a check, see beginCommandIf.
+func (c *Client) store(numSet imap.NumSet, store *imap.StoreFlags, options *imap.StoreOptions, check func() error) *FetchCommand {
 	cmd := &FetchCommand{
 		numSet: numSet,
 		msgs:   make(chan *FetchMessageData, 128),
 	}
-	enc := c.beginCommand(uidCmdName("STORE", imapwire.NumSetKind(numSet)), cmd)
+	enc := c.beginCommandIf(uidCmdName("STORE", imapwire.NumSetKind(numSet)), cmd, check)
 	enc.SP().NumSet(numSet).SP()
 	// An explicit "UNCHANGEDSINCE 0" is the always-fail probe of RFC 7162
 	// §3.1.3.1 and must reach the server, so emit the modifier whenever it is

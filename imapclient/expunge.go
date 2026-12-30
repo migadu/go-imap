@@ -6,18 +6,32 @@ import (
 
 // Expunge sends an EXPUNGE command.
 func (c *Client) Expunge() *ExpungeCommand {
-	cmd := &ExpungeCommand{seqNums: make(chan uint32, 128)}
-	c.beginCommand("EXPUNGE", cmd).end()
-	return cmd
+	return c.expunge(nil, nil)
 }
 
 // UIDExpunge sends a UID EXPUNGE command.
 //
 // This command requires support for IMAP4rev2 or the UIDPLUS extension.
 func (c *Client) UIDExpunge(uids imap.UIDSet) *ExpungeCommand {
+	if uids == nil {
+		// An empty set is an error, not a request to expunge everything.
+		uids = imap.UIDSet{}
+	}
+	return c.expunge(uids, nil)
+}
+
+// expunge sends UID EXPUNGE, or EXPUNGE if uids is nil. See beginCommandIf for
+// check.
+func (c *Client) expunge(uids imap.UIDSet, check func() error) *ExpungeCommand {
 	cmd := &ExpungeCommand{seqNums: make(chan uint32, 128)}
-	enc := c.beginCommand("UID EXPUNGE", cmd)
-	enc.SP().NumSet(uids)
+	name := "EXPUNGE"
+	if uids != nil {
+		name = "UID EXPUNGE"
+	}
+	enc := c.beginCommandIf(name, cmd, check)
+	if uids != nil {
+		enc.SP().NumSet(uids)
+	}
 	enc.end()
 	return cmd
 }

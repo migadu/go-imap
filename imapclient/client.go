@@ -260,6 +260,11 @@ type Client struct {
 	// A reset leaves pendingCmds before its tagged response has been parsed.
 	// Keep its session-reset barrier until the resulting state has been published.
 	completingSessionReset *commandBase // guarded by mutex
+	// selectionSeq and selectionDone are the seq and done fields of the last
+	// command sent which can change the selected mailbox, see
+	// isSelectionBarrier. Both are guarded by mutex.
+	selectionSeq  uint64
+	selectionDone <-chan struct{}
 
 	// autoIdle is the IDLE command the client runs on its own account
 	// (Options.AutoIdle), if any; autoIdleTimer starts it, and
@@ -707,6 +712,15 @@ func (c *Client) awaitGreeting() {
 }
 
 func (c *Client) beginCommand(name string, cmd command) *commandEncoder {
+	return c.beginCommandIf(name, cmd, nil)
+}
+
+// beginCommandIf is like beginCommand, but only sends the command if check
+// returns nil. Otherwise, the command fails with the error check returned.
+//
+// check is called with Client.mutex held. No other command can be sent between
+// the call and the command. A nil check always passes.
+func (c *Client) beginCommandIf(name string, cmd command, check func() error) *commandEncoder {
 	// No command may be written before the greeting has been read. The greeting
 	// is what says which state the connection starts in -- OK for not
 	// authenticated, PREAUTH for already authenticated, BYE for refused -- so
@@ -731,7 +745,7 @@ func (c *Client) beginCommand(name string, cmd command) *commandEncoder {
 	holdsAutoIdle := false
 	if idle, ok := cmd.(*idleCommand); c.options.AutoIdle > 0 && (!ok || !idle.auto) {
 		if !c.autoIdleMutex.LockUntil(c.closeCh) {
-			return c.rejectedCommand(cmd)
+			return c.rejectedCommand(cmd, c.cancellationErr())
 		}
 		holdsAutoIdle = true
 		c.stopAutoIdleLocked()
@@ -741,7 +755,7 @@ func (c *Client) beginCommand(name string, cmd command) *commandEncoder {
 		if holdsAutoIdle {
 			c.autoIdleMutex.Unlock()
 		}
-		return c.rejectedCommand(cmd)
+		return c.rejectedCommand(cmd, c.cancellationErr())
 	}
 
 	c.mutex.Lock()
@@ -751,7 +765,17 @@ func (c *Client) beginCommand(name string, cmd command) *commandEncoder {
 		if holdsAutoIdle {
 			c.autoIdleMutex.Unlock()
 		}
-		return c.rejectedCommand(cmd)
+		return c.rejectedCommand(cmd, c.cancellationErr())
+	}
+	if check != nil {
+		if err := check(); err != nil {
+			c.mutex.Unlock()
+			c.encMutex.Unlock()
+			if holdsAutoIdle {
+				c.autoIdleMutex.Unlock()
+			}
+			return c.rejectedCommand(cmd, err)
+		}
 	}
 
 	c.cmdTag++
@@ -769,6 +793,10 @@ func (c *Client) beginCommand(name string, cmd command) *commandEncoder {
 	}
 
 	c.pendingCmds = append(c.pendingCmds, cmd)
+	if isSelectionBarrier(cmd) {
+		c.selectionSeq = baseCmd.seq
+		c.selectionDone = baseCmd.done
+	}
 	// The read goroutine may already be parked waiting for the next response,
 	// in which case it armed its deadline before this command existed. Retune
 	// it now: SetReadDeadline applies to a read that is already blocked.
@@ -804,14 +832,26 @@ func (c *Client) beginCommand(name string, cmd command) *commandEncoder {
 	return enc
 }
 
-// rejectedCommand creates a private failed command after cancellation. It never
-// enters pendingCmds and its encoder never touches the connection's writer.
-func (c *Client) rejectedCommand(cmd command) *commandEncoder {
+// rejectedCommand creates a private failed command, after cancellation or when
+// the command must not be sent. It never enters pendingCmds and its encoder
+// never touches the connection's writer.
+func (c *Client) rejectedCommand(cmd command, err error) *commandEncoder {
 	*cmd.base() = commandBase{done: make(chan struct{})}
-	c.completeCommand(cmd, c.cancellationErr())
+	c.completeCommand(cmd, err)
 	enc := imapwire.NewEncoder(bufio.NewWriter(io.Discard), imapwire.ConnSideClient)
-	enc.SetError(c.cancellationErr())
+	enc.SetError(err)
 	return &commandEncoder{Encoder: enc, client: c, cmd: cmd.base()}
+}
+
+// waitSelection blocks until the last command sent which can change the
+// selected mailbox has completed and its effect is visible in Mailbox.
+func (c *Client) waitSelection() {
+	c.mutex.Lock()
+	done := c.selectionDone
+	c.mutex.Unlock()
+	if done != nil {
+		<-done
+	}
 }
 
 func (c *Client) deletePendingCmdByTag(tag string) command {
@@ -2152,7 +2192,8 @@ func (ce *commandEncoder) flush() {
 		ce.Encoder = nil
 		return
 	}
-	if err := ce.Encoder.CRLF(); err != nil {
+	// A rejected command isn't sent: its error says nothing about the connection.
+	if err := ce.Encoder.CRLF(); err != nil && ce.locked {
 		// TODO: consider stashing the error in Client to return it in future
 		// calls
 		ce.client.closeWithError(err)

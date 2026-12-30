@@ -151,6 +151,15 @@ func TestMoveFallbackStopsAfterError(t *testing.T) {
 					}
 					fields := strings.Fields(line)
 					tag, op := fields[0], fields[1]
+					if op == "UID" {
+						op = fields[2]
+					}
+					if op == "SEARCH" {
+						if _, err := fmt.Fprintf(conn, "* SEARCH 1\r\n%s OK SEARCH result\r\n", tag); err != nil {
+							return err
+						}
+						continue
+					}
 					status := "OK"
 					if op == fail {
 						status = "NO"
