@@ -2,6 +2,7 @@ package imapserver
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/migadu/go-imap"
@@ -304,6 +305,11 @@ func (t *SessionTracker) poll(w *UpdateWriter, allowExpunge bool) error {
 			t.queue = nil
 		}
 	}
+	if !w.FetchAllowed() {
+		var kept []trackerUpdate
+		updates, kept = splitNewMessages(updates)
+		t.queue = append(kept, t.queue...)
+	}
 	t.mutex.Unlock()
 
 	// RFC 7162 §3.2.10: once QRESYNC is enabled, expunges are reported as
@@ -358,6 +364,41 @@ func (t *SessionTracker) poll(w *UpdateWriter, allowExpunge bool) error {
 		}
 	}
 	return flushVanished()
+}
+
+// splitNewMessages splits updates into the ones to deliver for the client to
+// know about all new messages, and the ones to keep for later. The first never
+// include FETCH responses.
+func splitNewMessages(updates []trackerUpdate) (deliver, keep []trackerUpdate) {
+	end := 0 // of the updates up to the last EXISTS
+	for i, update := range updates {
+		if update.numMessages != 0 {
+			end = i + 1
+		}
+	}
+
+	for _, update := range updates[:end] {
+		if update.fetch != nil {
+			// Other sessions share the original.
+			fetch := *update.fetch
+			keep = append(keep, trackerUpdate{fetch: &fetch})
+			continue
+		}
+		deliver = append(deliver, update)
+		if update.expunge == 0 {
+			continue
+		}
+		// This EXPUNGE overtakes the FETCH responses kept so far.
+		keep = slices.DeleteFunc(keep, func(kept trackerUpdate) bool {
+			return kept.fetch.seqNum == update.expunge
+		})
+		for _, kept := range keep {
+			if kept.fetch.seqNum > update.expunge {
+				kept.fetch.seqNum--
+			}
+		}
+	}
+	return deliver, append(keep, updates[end:]...)
 }
 
 // QueuedUpdates returns the number of updates waiting to be delivered to this

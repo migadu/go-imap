@@ -207,11 +207,7 @@ func (c *Conn) handleFetch(dec *imapwire.Decoder, numKind NumKind) error {
 	if numKind == NumKindUID {
 		options.UID = true
 
-		// A UID can name a message the client has not been told about, which
-		// has no sequence number to put in the response yet. Announce pending
-		// messages first (RFC 9051 §7.4.1). EXPUNGE is allowed here too: the
-		// arguments of a UID command do not depend on sequence numbers.
-		if err := c.poll("UID FETCH"); err != nil {
+		if err := c.announceMessages(); err != nil {
 			return err
 		}
 	}
@@ -605,7 +601,7 @@ func (w *FetchWriter) WriteMailboxFlags(flags []imap.Flag) error {
 // seqNum is the message's sequence number as the client sees it, and must not
 // be zero. SessionTracker.EncodeSeqNum returns zero for a message the client
 // has not been told about; leave such a message out, as if it had arrived after
-// the command. Pending updates are polled before Session.Fetch is called for
+// the command. New messages are announced before Session.Fetch is called for
 // UID FETCH, so this only concerns messages which arrive while the command
 // runs, or which NOTIFY (RFC 5465) keeps from being announced.
 //
