@@ -20,9 +20,9 @@ var (
 // waits for each command before sending the next, stopping if one fails, and
 // fails without copying anything if the selected mailbox is read-only.
 //
-// The fallback first looks up the UIDs of the messages with UID SEARCH, unless
-// numSet names individual UIDs only. This makes all of its commands refer to
-// the same messages, even if other clients add or remove some meanwhile.
+// The fallback first looks up the UIDs of the messages with UID SEARCH. This
+// makes all of its commands refer to the same messages, even if other clients
+// add or remove some meanwhile.
 //
 // Unless the server supports UIDPLUS, the fallback removes all messages marked
 // \Deleted in the selected mailbox, including unrelated ones.
@@ -42,64 +42,61 @@ func (c *Client) Move(numSet imap.NumSet, mailbox string) *MoveCommand {
 // and [UID] EXPUNGE.
 //
 // The commands can't be pipelined: the server would still delete the messages
-// if COPY fails. They can't share numSet either: sequence numbers, "*" and
-// ranges of UIDs can refer to other messages once COPY completes, and those
-// would be deleted without having been copied.
+// if COPY fails. They can't share numSet either: once COPY completes, sequence
+// numbers and "*" can refer to other messages, and UIDs which didn't exist can
+// have been assigned. These messages would be deleted without a copy.
 func (c *Client) moveFallback(numSet imap.NumSet, mailbox string) *MoveCommand {
 	cmd := &MoveCommand{}
 
-	// Whether the mailbox is read-only isn't known while it is being selected.
-	c.waitSelection()
-	// Stop before COPY, since STORE would fail and leave the copies behind.
-	if mbox := c.Mailbox(); mbox != nil && mbox.ReadOnly {
-		cmd.err = errMoveReadOnly
+	// Even a UID named individually may not be assigned to a message yet.
+	var criteria imap.SearchCriteria
+	switch numSet := numSet.(type) {
+	case imap.SeqSet:
+		criteria.SeqNum = []imap.SeqSet{numSet}
+	case imap.UIDSet:
+		criteria.UID = []imap.UIDSet{numSet}
+	}
+	search := c.UIDSearch(&criteria, nil)
+	data, err := search.Wait()
+	if err != nil {
+		cmd.err = err
+		return cmd
+	}
+	found, _ := data.All.(imap.UIDSet)
+	uids := pinUIDs(numSet, found)
+	if len(uids) == 0 {
+		// Missing UIDs are ignored (RFC 9051 §6.4.9), but sequence numbers
+		// must refer to existing messages.
+		if _, ok := numSet.(imap.SeqSet); ok {
+			cmd.err = fmt.Errorf("imapclient: no messages to move in sequence set %v", numSet)
+		}
 		return cmd
 	}
 
-	// UIDs are only meaningful in the mailbox they come from. Once the first
-	// command is sent, the next ones must not follow a SELECT.
-	var firstSeq uint64
-	sameSelection := func() error { // Client.mutex is held
-		if firstSeq != 0 && c.selectionSeq > firstSeq {
+	// UIDs are only meaningful in the mailbox they come from, so the commands
+	// using them must not follow a SELECT. Client.mutex is held.
+	sameSelection := func() error {
+		if c.selectionSeq > search.seq {
 			return errMoveSelectionChanged
 		}
 		return nil
 	}
-
-	uids, ok := individualUIDs(numSet)
-	if !ok {
-		var criteria imap.SearchCriteria
-		switch numSet := numSet.(type) {
-		case imap.SeqSet:
-			criteria.SeqNum = []imap.SeqSet{numSet}
-		case imap.UIDSet:
-			criteria.UID = []imap.UIDSet{numSet}
+	// STORE would fail in a read-only mailbox and leave the copies behind. This
+	// is checked last, because the server can change it at any time. SEARCH has
+	// completed, and so has the SELECT before it: c.mailbox is up-to-date.
+	canMove := func() error {
+		if err := sameSelection(); err != nil {
+			return err
 		}
-		search := c.UIDSearch(&criteria, nil)
-		firstSeq = search.seq
-		data, err := search.Wait()
-		if err != nil {
-			cmd.err = err
-			return cmd
+		if c.mailbox != nil && c.mailbox.ReadOnly {
+			return errMoveReadOnly
 		}
-		found, _ := data.All.(imap.UIDSet)
-		uids = pinUIDs(numSet, found)
-		if len(uids) == 0 {
-			// Missing UIDs are ignored (RFC 9051 §6.4.9), but sequence numbers
-			// must refer to existing messages.
-			if _, ok := numSet.(imap.SeqSet); ok {
-				cmd.err = fmt.Errorf("imapclient: no messages to move in sequence set %v", numSet)
-			}
-			return cmd
-		}
+		return nil
 	}
 
-	enc := c.beginCommandIf("UID COPY", cmd, sameSelection)
+	enc := c.beginCommandIf("UID COPY", cmd, canMove)
 	enc.SP().NumSet(uids).SP().Mailbox(mailbox)
 	enc.end()
-	if firstSeq == 0 {
-		firstSeq = cmd.seq
-	}
 	if err := cmd.wait(); err != nil {
 		return cmd // the error is returned by MoveCommand.Wait
 	}
@@ -121,22 +118,6 @@ func (c *Client) moveFallback(numSet imap.NumSet, mailbox string) *MoveCommand {
 		cmd.expunge = c.expunge(nil, sameSelection)
 	}
 	return cmd
-}
-
-// individualUIDs returns numSet if it only lists individual UIDs. These always
-// refer to the same messages, unlike a range, which may include UIDs the server
-// hasn't assigned yet.
-func individualUIDs(numSet imap.NumSet) (imap.UIDSet, bool) {
-	uids, ok := numSet.(imap.UIDSet)
-	if !ok || imap.IsSearchRes(uids) {
-		return nil, false
-	}
-	for _, r := range uids {
-		if r.Start == 0 || r.Start != r.Stop {
-			return nil, false
-		}
-	}
-	return uids, true
 }
 
 // pinUIDs returns a set of UIDs which refers to the messages numSet matched,

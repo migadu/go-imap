@@ -260,11 +260,9 @@ type Client struct {
 	// A reset leaves pendingCmds before its tagged response has been parsed.
 	// Keep its session-reset barrier until the resulting state has been published.
 	completingSessionReset *commandBase // guarded by mutex
-	// selectionSeq and selectionDone are the seq and done fields of the last
-	// command sent which can change the selected mailbox, see
-	// isSelectionBarrier. Both are guarded by mutex.
-	selectionSeq  uint64
-	selectionDone <-chan struct{}
+	// selectionSeq is the seq field of the last command sent which can change
+	// the selected mailbox, see isSelectionBarrier. Guarded by mutex.
+	selectionSeq uint64
 
 	// autoIdle is the IDLE command the client runs on its own account
 	// (Options.AutoIdle), if any; autoIdleTimer starts it, and
@@ -795,7 +793,6 @@ func (c *Client) beginCommandIf(name string, cmd command, check func() error) *c
 	c.pendingCmds = append(c.pendingCmds, cmd)
 	if isSelectionBarrier(cmd) {
 		c.selectionSeq = baseCmd.seq
-		c.selectionDone = baseCmd.done
 	}
 	// The read goroutine may already be parked waiting for the next response,
 	// in which case it armed its deadline before this command existed. Retune
@@ -841,17 +838,6 @@ func (c *Client) rejectedCommand(cmd command, err error) *commandEncoder {
 	enc := imapwire.NewEncoder(bufio.NewWriter(io.Discard), imapwire.ConnSideClient)
 	enc.SetError(err)
 	return &commandEncoder{Encoder: enc, client: c, cmd: cmd.base()}
-}
-
-// waitSelection blocks until the last command sent which can change the
-// selected mailbox has completed and its effect is visible in Mailbox.
-func (c *Client) waitSelection() {
-	c.mutex.Lock()
-	done := c.selectionDone
-	c.mutex.Unlock()
-	if done != nil {
-		<-done
-	}
 }
 
 func (c *Client) deletePendingCmdByTag(tag string) command {
