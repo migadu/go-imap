@@ -872,7 +872,10 @@ func (dec *Decoder) quoted(ptr *string, allowStrayQuotes bool) bool {
 			if !ok {
 				return false
 			}
-			if ch == '\r' || ch == '\n' {
+			// RFC 9051 §9 permits only DQUOTE and backslash here. Reject
+			// malformed commands instead of silently rewriting a mailbox
+			// name, while retaining tolerance for nonconforming responses.
+			if ch == '\r' || ch == '\n' || (dec.side == ConnSideServer && ch != '"' && ch != '\\') {
 				dec.mustUnreadByte()
 				return dec.Expect(false, "quoted-specials")
 			}
