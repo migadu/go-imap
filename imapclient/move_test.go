@@ -1,0 +1,127 @@
+package imapclient_test
+
+import (
+	"net"
+	"testing"
+
+	"github.com/migadu/go-imap"
+	"github.com/migadu/go-imap/imapclient"
+	"github.com/migadu/go-imap/imapserver"
+	"github.com/migadu/go-imap/imapserver/imapmemserver"
+)
+
+// newMoveFallbackClient returns a client connected to a server which doesn't
+// support MOVE. INBOX is selected and contains a single message.
+func newMoveFallbackClient(t *testing.T) *imapclient.Client {
+	t.Helper()
+	user := imapmemserver.NewUser(testUsername, testPassword)
+	for _, name := range []string{"INBOX", "Archive"} {
+		if err := user.Create(t.Context(), name, nil); err != nil {
+			t.Fatalf("Create(%q) = %v", name, err)
+		}
+	}
+	memServer := imapmemserver.New()
+	memServer.AddUser(user)
+
+	server := imapserver.New(&imapserver.Options{
+		NewSession: func(conn *imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
+			return memServer.NewSession(), nil, nil
+		},
+		InsecureAuth: true,
+		Caps: imap.CapSet{
+			imap.CapIMAP4rev1: {},
+			imap.CapUIDPlus:   {},
+		},
+	})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen() = %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go server.Serve(ln)
+	t.Cleanup(func() { server.Close() })
+
+	client, err := imapclient.DialInsecure(ln.Addr().String(), nil)
+	if err != nil {
+		t.Fatalf("DialInsecure() = %v", err)
+	}
+	t.Cleanup(func() { client.Close() })
+
+	if err := client.Login(testUsername, testPassword).Wait(); err != nil {
+		t.Fatalf("Login().Wait() = %v", err)
+	}
+
+	appendCmd := client.Append("INBOX", int64(len(simpleRawMessage)), nil)
+	if _, err := appendCmd.Write([]byte(simpleRawMessage)); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendCmd.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := appendCmd.Wait(); err != nil {
+		t.Fatalf("Append().Wait() = %v", err)
+	}
+	if _, err := client.Select("INBOX", nil).Wait(); err != nil {
+		t.Fatalf("Select().Wait() = %v", err)
+	}
+	return client
+}
+
+func moveMessageCount(t *testing.T, client *imapclient.Client, mailbox string) uint32 {
+	data, err := client.Status(mailbox, &imap.StatusOptions{NumMessages: true}).Wait()
+	if err != nil {
+		t.Fatalf("Status(%q).Wait() = %v", mailbox, err)
+	}
+	if data.NumMessages == nil {
+		t.Fatalf("Status(%q) missing MESSAGES", mailbox)
+	}
+	return *data.NumMessages
+}
+
+func TestMoveFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		numSet imap.NumSet
+	}{
+		{"seq", imap.SeqSetNum(1)},
+		{"uid", imap.UIDSetNum(1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newMoveFallbackClient(t)
+
+			if _, err := client.Move(tc.numSet, "Archive").Wait(); err != nil {
+				t.Fatalf("Move().Wait() = %v", err)
+			}
+			if n := moveMessageCount(t, client, "INBOX"); n != 0 {
+				t.Errorf("INBOX has %v messages, want 0", n)
+			}
+			if n := moveMessageCount(t, client, "Archive"); n != 1 {
+				t.Errorf("Archive has %v messages, want 1", n)
+			}
+		})
+	}
+}
+
+// Reported by @emmekappa in emersion/go-imap#809.
+// If COPY fails, the messages must not be deleted from the source mailbox.
+func TestMoveFallbackCopyError(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		numSet imap.NumSet
+	}{
+		{"seq", imap.SeqSetNum(1)},
+		{"uid", imap.UIDSetNum(1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newMoveFallbackClient(t)
+
+			if _, err := client.Move(tc.numSet, "Missing").Wait(); err == nil {
+				t.Fatal("Move().Wait() = nil, want an error")
+			}
+			if n := moveMessageCount(t, client, "INBOX"); n != 1 {
+				t.Errorf("INBOX has %v messages, want 1", n)
+			}
+		})
+	}
+}
