@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"testing"
@@ -60,76 +61,86 @@ func TestMoveFallbackKeepsNewMessages(t *testing.T) {
 	}
 }
 
-// UIDs of one mailbox refer to unrelated messages in another. If a different
-// goroutine selects one while COPY is running, STORE must not follow.
+// UIDs name other messages in another mailbox, so the fallback must stop once
+// one is selected, whichever of its commands is running.
 func TestMoveFallbackStopsWhenSelectionChanges(t *testing.T) {
-	copying := make(chan struct{})
-	c, done := newSelectIsolation307Peer(t, "IMAP4rev1 UIDPLUS", nil, func(br *bufio.Reader, conn net.Conn) error {
-		tag, err := readSelectIsolation307Command(br)
-		if err != nil {
-			return err
-		}
-		if err := writeSelectIsolation307Data(conn, tag, 1, `\Seen`, `\Seen`); err != nil {
-			return err
-		}
-		copyTag, err := readSelectIsolation307Command(br)
-		if err != nil {
-			return err
-		}
-		close(copying)
-		selectTag, err := readSelectIsolation307Command(br)
-		if err != nil {
-			return err
-		}
-		if _, err := fmt.Fprintf(conn, "%s OK [COPYUID 7 1 31] copied\r\n", copyTag); err != nil {
-			return err
-		}
-		if err := writeSelectIsolation307Data(conn, selectTag, 1, `\Seen`, `\Seen`); err != nil {
-			return err
-		}
-		line, err := br.ReadString('\n')
-		if err != nil {
-			return err
-		}
-		tag, command, _ := strings.Cut(strings.TrimSpace(line), " ")
-		if _, err := fmt.Fprintf(conn, "%s OK done\r\n", tag); err != nil {
-			return err
-		}
-		if command != "NOOP" {
-			return fmt.Errorf("got %q after another mailbox was selected, want NOOP", command)
-		}
-		return nil
-	})
-	if _, err := c.Select("Work", nil).Wait(); err != nil {
-		t.Fatal(err)
-	}
-	_ = c.Caps()
+	for _, during := range []string{"SEARCH", "COPY"} {
+		t.Run(during, func(t *testing.T) {
+			running := make(chan struct{})
+			c, done := newSelectIsolation307Peer(t, "IMAP4rev1 UIDPLUS", nil, func(br *bufio.Reader, conn net.Conn) error {
+				readCommand := func() (tag, name string, err error) {
+					line, err := br.ReadString('\n')
+					tag, name, _ = strings.Cut(strings.TrimSpace(line), " ")
+					name, _, _ = strings.Cut(strings.TrimPrefix(name, "UID "), " ")
+					return tag, name, err
+				}
+				changed := false
+				for {
+					tag, name, err := readCommand()
+					if err != nil {
+						return err
+					}
+					if changed && name != "NOOP" {
+						return fmt.Errorf("got %s after another mailbox was selected, want NOOP", name)
+					}
 
-	type result struct {
-		data *imapclient.MoveData
-		err  error
-	}
-	moved := make(chan result, 1)
-	go func() {
-		data, err := c.Move(imap.UIDSetNum(1), "Archive").Wait()
-		moved <- result{data, err}
-	}()
-	<-copying
-	if _, err := c.Select("Other", nil).Wait(); err != nil {
-		t.Fatal(err)
-	}
-	res := <-moved
-	if err := c.Noop().Wait(); err != nil {
-		t.Error(err)
-	}
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	if res.err == nil {
-		t.Error("Move succeeded without removing the message")
-	}
-	if res.data == nil || res.data.UIDValidity != 7 {
-		t.Errorf("MoveData = %+v, want the result of COPY", res.data)
+					var selectTag string
+					if name == during {
+						close(running)
+						if selectTag, _, err = readCommand(); err != nil {
+							return err
+						}
+						changed = true
+					}
+					switch name {
+					case "SELECT":
+						err = writeSelectIsolation307Data(conn, tag, 1, `\Seen`, `\Seen`)
+					case "SEARCH":
+						_, err = fmt.Fprintf(conn, "* SEARCH 1\r\n%s OK done\r\n", tag)
+					case "COPY":
+						_, err = fmt.Fprintf(conn, "%s OK [COPYUID 7 1 31] copied\r\n", tag)
+					default:
+						_, err = fmt.Fprintf(conn, "%s OK done\r\n", tag)
+					}
+					if err == nil && selectTag != "" {
+						err = writeSelectIsolation307Data(conn, selectTag, 1, `\Seen`, `\Seen`)
+					}
+					if err != nil || name == "NOOP" {
+						return err
+					}
+				}
+			})
+			if _, err := c.Select("Work", nil).Wait(); err != nil {
+				t.Fatal(err)
+			}
+
+			type result struct {
+				data *imapclient.MoveData
+				err  error
+			}
+			moved := make(chan result, 1)
+			go func() {
+				data, err := c.Move(imap.SeqSetNum(1), "Archive").Wait()
+				moved <- result{data, err}
+			}()
+			<-running
+			if _, err := c.Select("Other", nil).Wait(); err != nil {
+				t.Fatal(err)
+			}
+			res := <-moved
+			if err := c.Noop().Wait(); err != nil {
+				t.Error(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if res.err == nil {
+				t.Error("Move succeeded without removing the message")
+			}
+			if copied := res.data != nil && res.data.UIDValidity == 7; copied != (during == "COPY") {
+				t.Errorf("MoveData = %+v, want the result of COPY only if it was sent", res.data)
+			}
+		})
 	}
 }
 
@@ -146,6 +157,11 @@ func TestMoveFallbackReportsPartialCompletion(t *testing.T) {
 					}
 					tag, command, _ := strings.Cut(line, " ")
 					command, _, _ = strings.Cut(strings.TrimPrefix(command, "UID "), " ")
+					if command == "SEARCH" {
+						if _, err := io.WriteString(conn, "* SEARCH 1\r\n"); err != nil {
+							return err
+						}
+					}
 					status := "OK"
 					if command == fail {
 						status = "NO"
