@@ -13,6 +13,7 @@ import (
 	"github.com/emersion/go-message/textproto"
 
 	"github.com/migadu/go-imap"
+	"github.com/migadu/go-imap/internal"
 	"github.com/migadu/go-imap/internal/imapwire"
 	"github.com/migadu/go-imap/mailaddr"
 )
@@ -84,7 +85,7 @@ func ExtractBodySection(r io.Reader, item *imap.FetchItemBodySection) []byte {
 		_, _ = io.Copy(&buf, body)
 	}
 
-	return extractPartial(buf.Bytes(), item.Partial)
+	return internal.ExtractPartial(buf.Bytes(), item.Partial)
 }
 
 // filterHeaderFields keeps (keep == true) or removes (keep == false) the header
@@ -217,22 +218,6 @@ func openMessagePart(header textproto.Header, body io.Reader, parentMediaType st
 	return header, body
 }
 
-func extractPartial(b []byte, partial *imap.SectionPartial) []byte {
-	if partial == nil {
-		return b
-	}
-
-	if partial.Offset > int64(len(b)) {
-		return nil
-	}
-	// Offset+Size can overflow int64, so clamp the remaining length instead.
-	size := int64(len(b)) - partial.Offset
-	if partial.Size >= 0 && partial.Size < size {
-		size = partial.Size
-	}
-	return b[partial.Offset : partial.Offset+size]
-}
-
 // ErrUnknownCTE is the error DecodeBinarySection and DecodeBinarySectionSize
 // return for a section whose Content-Transfer-Encoding they cannot decode. RFC
 // 9051 §7.5.2: "If the server does not know how to decode the section's
@@ -256,7 +241,7 @@ func DecodeBinarySection(r io.Reader, item *imap.FetchItemBinarySection) ([]byte
 	if err := writeBinarySection(&buf, r, item.Part, false); err != nil {
 		return nil, err
 	}
-	return extractPartial(buf.Bytes(), item.Partial), nil
+	return internal.ExtractPartial(buf.Bytes(), item.Partial), nil
 }
 
 // DecodeBinarySectionSize returns the size of the section DecodeBinarySection
@@ -281,7 +266,7 @@ func DecodeBinarySectionSize(r io.Reader, item *imap.FetchItemBinarySectionSize)
 func ExtractBinarySection(r io.Reader, item *imap.FetchItemBinarySection) []byte {
 	var buf bytes.Buffer
 	_ = writeBinarySection(&buf, r, item.Part, true)
-	return extractPartial(buf.Bytes(), item.Partial)
+	return internal.ExtractPartial(buf.Bytes(), item.Partial)
 }
 
 // ExtractBinarySectionSize returns the size of the section

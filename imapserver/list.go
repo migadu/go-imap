@@ -7,7 +7,6 @@ import (
 	"github.com/migadu/go-imap"
 	"github.com/migadu/go-imap/internal"
 	"github.com/migadu/go-imap/internal/imapwire"
-	"github.com/migadu/go-imap/internal/utf7"
 )
 
 func (c *Conn) handleList(dec *imapwire.Decoder) error {
@@ -30,6 +29,12 @@ func (c *Conn) handleList(dec *imapwire.Decoder) error {
 	}
 
 	c.commitCondStore()
+	// Only basic LIST uses an empty pattern for delimiter discovery.
+	// Extended LIST ignores empty patterns (RFC 5258 §3). If none
+	// remain, there is nothing to match.
+	if syntax.extended && len(pattern) == 0 {
+		return nil
+	}
 	w := &ListWriter{
 		conn:    c,
 		options: options,
@@ -348,7 +353,11 @@ func readListCmd(c *Conn, dec *imapwire.Decoder) (ref string, patterns []string,
 		return "", nil, options, syntax, dec.Err()
 	}
 
+	// A list containing "" has an element, even though it is ignored
+	// for matching. Only () is a syntax error.
+	var sawPattern bool
 	hasPatterns, err = dec.List(func() error {
+		sawPattern = true
 		pattern, err := readListMailbox(dec)
 		if err == nil && pattern != "" {
 			patterns = append(patterns, pattern)
@@ -357,7 +366,7 @@ func readListCmd(c *Conn, dec *imapwire.Decoder) (ref string, patterns []string,
 	})
 	if err != nil {
 		return "", nil, options, syntax, err
-	} else if hasPatterns && len(patterns) == 0 {
+	} else if hasPatterns && !sawPattern {
 		if optErr == nil {
 			optErr = newClientBugError("LIST-EXTENDED requires a non-empty parenthesized pattern list")
 		}
@@ -406,13 +415,7 @@ func readListMailbox(dec *imapwire.Decoder) (string, error) {
 		}
 	}
 
-	// Same rule as Decoder.ExpectMailbox: in UTF-8 mode the pattern is taken
-	// verbatim, since modified UTF-7 does not apply there and '&' is an
-	// ordinary character.
-	if dec.QuotedUTF8 {
-		return mailbox, nil
-	}
-	pattern, err := utf7.Decode(mailbox)
+	pattern, err := dec.DecodeMailbox(mailbox)
 	if err != nil {
 		// The client's syntax, as in Decoder.ExpectMailbox.
 		return "", &imapwire.DecoderExpectError{

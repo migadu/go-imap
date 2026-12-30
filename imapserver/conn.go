@@ -456,6 +456,7 @@ func (c *Conn) serve() {
 		dec.CheckBufferedLiteralFunc = c.checkBufferedLiteral
 
 		dec.QuotedUTF8 = c.useQuotedUTF8()
+		dec.UTF8Accept = c.enabledHas(imap.CapUTF8Accept)
 
 		if c.state == imap.ConnStateLogout {
 			break

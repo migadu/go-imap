@@ -25,20 +25,23 @@ func TestMoveFallbackCopyUIDRoutingIsRaceFree(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			// An unsolicited native-MOVE response must not race with a fallback
-			// command still publishing its STORE/EXPUNGE companions.
-			if _, err = fmt.Fprint(conn, "* OK [COPYUID 7 1 31] unsolicited move result\r\n"); err != nil {
+			// A fallback must ignore unsolicited MOVE data and keep the COPY
+			// result from the tagged reply. Each step waits for its predecessor.
+			if _, err = fmt.Fprintf(conn, "* OK [COPYUID 7 1 31] unsolicited move result\r\n%s OK [COPYUID 7 1 32] copy\r\n", copyTag); err != nil {
 				return err
 			}
 			storeTag, err := readSelectIsolation307Command(br)
 			if err != nil {
 				return err
 			}
+			if _, err = fmt.Fprintf(conn, "%s OK store\r\n", storeTag); err != nil {
+				return err
+			}
 			expungeTag, err := readSelectIsolation307Command(br)
 			if err != nil {
 				return err
 			}
-			if _, err = fmt.Fprintf(conn, "%s OK [COPYUID 7 1 32] copy\r\n%s OK store\r\n%s OK expunge\r\n", copyTag, storeTag, expungeTag); err != nil {
+			if _, err = fmt.Fprintf(conn, "%s OK expunge\r\n", expungeTag); err != nil {
 				return err
 			}
 		}

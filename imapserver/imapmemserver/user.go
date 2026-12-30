@@ -212,10 +212,20 @@ func (u *User) create(name string, source *UserSession) error {
 		}
 	}
 
+	u.createLocked(name, source, nil)
+	return nil
+}
+
+// createLocked installs a mailbox under an unused name. For RENAME INBOX,
+// populate it before making it visible or sending any destination events.
+func (u *User) createLocked(name string, source *UserSession, inbox *Mailbox) {
 	// UIDVALIDITY must change if a mailbox is deleted and re-created with the
 	// same name.
 	u.prevUidValidity++
 	mbox := NewMailbox(name, u.prevUidValidity)
+	if inbox != nil {
+		inbox.moveAll(mbox)
+	}
 	mbox.notify = u.notify.broadcast
 
 	// Initialize ACL with full rights for the owner
@@ -224,7 +234,9 @@ func (u *User) create(name string, source *UserSession) error {
 	u.mailboxes[name] = mbox
 	u.notify.broadcast(memNotifyEvent{kind: evMailboxCreated, mailbox: name, source: source})
 	u.notifyParentLocked(name, source)
-	return nil
+	if len(mbox.l) != 0 {
+		u.notify.broadcast(memNotifyEvent{kind: evMessageNew, mailbox: name, mbox: mbox, source: source})
+	}
 }
 
 // notifyParentLocked reports the direct parent of a created or deleted mailbox,
@@ -293,6 +305,15 @@ func (u *User) rename(w *imapserver.RenameWriter, oldName, newName string, sourc
 			Code: imap.ResponseCodeAlreadyExists,
 			Text: "Mailbox already exists",
 		}
+	}
+
+	// RENAME INBOX creates a mailbox and moves the messages into it
+	// (RFC 9051 §6.3.6). INBOX keeps its identity and selected sessions,
+	// so there is no mailbox name change to announce with OLDNAME.
+	if oldName == "INBOX" {
+		u.createLocked(newName, source, mbox)
+		u.mutex.Unlock()
+		return nil
 	}
 
 	mbox.rename(newName)

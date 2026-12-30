@@ -99,3 +99,33 @@ func TestListExtendedRefusedWithoutCapability(t *testing.T) {
 		})
 	}
 }
+
+// RFC 5258 §3 reserves delimiter discovery for a basic LIST with an
+// empty pattern. See fox.cpp's emersion/go-imap#814.
+func TestListEmptyPatterns(t *testing.T) {
+	rc := newSearchRev2Conn(t, imap.CapSet{imap.CapIMAP4rev1: {}, imap.CapListExtended: {}})
+	for _, tc := range []struct{ cmd, want string }{
+		{`LIST "" ""`, `* LIST (\Noselect) "/" ""`},
+		{`LIST "" ("")`, ""},
+		{`LIST "" ("" "")`, ""},
+		{`LIST () "" ""`, ""},
+		{`LIST "" "" RETURN (CHILDREN)`, ""},
+		{`LIST "" ("" "INBOX")`, `* LIST () "/" INBOX`},
+	} {
+		resp, tagged := rc.try(tc.cmd)
+		list := strings.TrimSuffix(resp, tagged)
+		if !strings.Contains(tagged, " OK ") || strings.TrimSpace(list) != tc.want {
+			t.Errorf("%s: got %q, want %q followed by OK", tc.cmd, resp, tc.want)
+		}
+	}
+	for _, cmd := range []string{`LIST "" ()`, `LIST "" ("") RETURN (UNKNOWN)`} {
+		if _, tagged := rc.try(cmd); !strings.Contains(tagged, " BAD ") {
+			t.Errorf("%s: got %q, want BAD", cmd, tagged)
+		}
+	}
+
+	plain := newSearchRev2Conn(t, imap.CapSet{imap.CapIMAP4rev1: {}})
+	if _, tagged := plain.try(`LIST "" ("")`); !strings.Contains(tagged, " BAD ") {
+		t.Errorf("extended empty pattern without LIST-EXTENDED: got %q, want BAD", tagged)
+	}
+}

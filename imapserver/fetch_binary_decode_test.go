@@ -286,3 +286,24 @@ func TestNotifyMessageNewBinaryUnknownCTEDoesNotAbortConn(t *testing.T) {
 		t.Errorf("watcher missed MessageNew FETCH for valid message 2: %q", all)
 	}
 }
+
+// Adjacent partials of the same part can share the decoded bytes, but
+// offsets, literal8 selection and the next part must stay independent.
+func TestFetchBinaryConsecutivePartials(t *testing.T) {
+	rc := newSearchRev2Conn(t, imap.CapSet{imap.CapIMAP4rev1: {}, imap.CapBinary: {}})
+	rc.appendMessage("Content-Type: multipart/mixed; boundary=b\r\n\r\n" +
+		"--b\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\r\nAGFi\r\n" +
+		"--b\r\nContent-Type: text/plain\r\n\r\nxyz\r\n--b--\r\n")
+	rc.do("SELECT INBOX")
+	resp := rc.do("FETCH 1 (BINARY.PEEK[1]<0.1> BINARY.PEEK[1]<1.2> BINARY.PEEK[2]<1.2> BINARY.PEEK[1])")
+	for _, want := range []string{
+		"BINARY[1]<0> ~{1}\r\n\x00",
+		"BINARY[1]<1> {2}\r\nab",
+		"BINARY[2]<1> {2}\r\nyz",
+		"BINARY[1] ~{3}\r\n\x00ab",
+	} {
+		if !strings.Contains(resp, want) {
+			t.Errorf("missing %q in %q", want, resp)
+		}
+	}
+}

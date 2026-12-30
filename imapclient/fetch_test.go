@@ -2,6 +2,7 @@ package imapclient_test
 
 import (
 	"bufio"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -109,5 +110,46 @@ func TestFetch_emptyLiteralMissingSP(t *testing.T) {
 	}
 	if msg := messages[0]; msg.UID != 42 {
 		t.Errorf("UID = %v, want 42", msg.UID)
+	}
+}
+
+// RFC 9051 §6.4.5. Adapted from emersion/go-imap#820 by Omar Mohamad.
+func TestFetchBinarySectionSetsSeen(t *testing.T) {
+	for _, peek := range []bool{false, true} {
+		t.Run(fmt.Sprintf("peek=%v", peek), func(t *testing.T) {
+			client, server := newClientServerPair(t, imap.ConnStateSelected)
+			defer client.Close()
+			defer server.Close()
+
+			seqSet := imap.SeqSetNum(1)
+			before, err := client.Fetch(seqSet, &imap.FetchOptions{ModSeq: true}).Collect()
+			if err != nil || len(before) != 1 {
+				t.Fatalf("FETCH MODSEQ returned %d messages, err=%v", len(before), err)
+			}
+			fetchOptions := &imap.FetchOptions{
+				BinarySection: []*imap.FetchItemBinarySection{{Peek: peek}},
+			}
+			if _, err := client.Fetch(seqSet, fetchOptions).Collect(); err != nil {
+				t.Fatalf("Fetch() = %v", err)
+			}
+
+			messages, err := client.Fetch(seqSet, &imap.FetchOptions{Flags: true, ModSeq: true}).Collect()
+			if err != nil {
+				t.Fatalf("Fetch() = %v", err)
+			} else if len(messages) != 1 {
+				t.Fatalf("len(messages) = %v, want 1", len(messages))
+			}
+
+			if (messages[0].ModSeq > before[0].ModSeq) == peek {
+				t.Errorf("MODSEQ went from %d to %d, want increase=%v", before[0].ModSeq, messages[0].ModSeq, !peek)
+			}
+			seen := false
+			for _, flag := range messages[0].Flags {
+				seen = seen || strings.EqualFold(string(flag), string(imap.FlagSeen))
+			}
+			if seen == peek {
+				t.Errorf("\\Seen set = %v, want %v (flags: %v)", seen, !peek, messages[0].Flags)
+			}
+		})
 	}
 }

@@ -44,3 +44,24 @@ func TestDecoderResetCount(t *testing.T) {
 		t.Fatalf("second Text() after ResetCount = %q (err=%v); want BBBBB", s, dec.Err())
 	}
 }
+
+// RFC 9051 §9 allows a backslash to quote only DQUOTE or backslash.
+// See emersion/go-imap#825, reported by @TurkishTM.
+func TestQuotedEscapes(t *testing.T) {
+	for _, tc := range []struct {
+		side        ConnSide
+		input, want string
+		valid       bool
+	}{
+		{ConnSideServer, `"a\nb"`, "", false},
+		{ConnSideServer, `"a\\b"`, `a\b`, true},
+		{ConnSideServer, `"a\"b"`, `a"b`, true},
+		{ConnSideClient, `"a\nb"`, "anb", true}, // Retain response leniency.
+	} {
+		dec := NewDecoder(bufio.NewReader(strings.NewReader(tc.input+"\r\n")), tc.side)
+		var got string
+		if ok := dec.Quoted(&got); ok != tc.valid || (ok && got != tc.want) || (!ok && dec.Err() == nil) {
+			t.Errorf("side %v, Quoted(%s) = %q, ok=%v, err=%v", tc.side, tc.input, got, ok, dec.Err())
+		}
+	}
+}

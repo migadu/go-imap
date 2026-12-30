@@ -250,6 +250,23 @@ func (mbox *Mailbox) rename(newName string) {
 	mbox.mutex.Unlock()
 }
 
+// moveAll moves the contents of INBOX to a new, still private mailbox.
+func (mbox *Mailbox) moveAll(dest *Mailbox) {
+	mbox.mutex.Lock()
+	defer mbox.mutex.Unlock()
+
+	if len(mbox.l) == 0 {
+		return
+	}
+	expunged := make(map[*message]struct{}, len(mbox.l))
+	for _, msg := range mbox.l {
+		dest.copyMsg(msg)
+		expunged[msg] = struct{}{}
+	}
+	mbox.expungeLocked(expunged)
+	mbox.l = nil
+}
+
 // SetSubscribed changes the subscription state of this mailbox.
 func (mbox *Mailbox) SetSubscribed(subscribed bool) {
 	mbox.mutex.Lock()
@@ -343,7 +360,9 @@ func (mbox *Mailbox) expungeLocked(expunged map[*message]struct{}) (seqNums []ui
 		if _, ok := expunged[msg]; ok {
 			seqNum := uint32(i) + 1
 			seqNums = append(seqNums, seqNum)
-			mbox.tracker.QueueExpunge(seqNum, msg.uid)
+			// Each queued EXPUNGE shifts later sequence numbers down.
+			// Only the n surviving messages still precede this one.
+			mbox.tracker.QueueExpunge(uint32(n)+1, msg.uid)
 			mbox.expunged = append(mbox.expunged, expungedMessage{uid: msg.uid, modSeq: expungeModSeq})
 		} else {
 			mbox.l[n] = msg
@@ -430,6 +449,12 @@ func (mbox *MailboxView) Fetch(ctx context.Context, w *imapserver.FetchWriter, n
 			break
 		}
 	}
+	for _, bs := range options.BinarySection {
+		if !bs.Peek {
+			markSeen = true
+			break
+		}
+	}
 
 	var err error
 	var flagsChanged bool
@@ -448,10 +473,12 @@ func (mbox *MailboxView) Fetch(ctx context.Context, w *imapserver.FetchWriter, n
 			return
 		}
 
-		if markSeen {
+		if _, seen := msg.flags[canonicalFlag(imap.FlagSeen)]; markSeen && !seen {
 			msg.flags[canonicalFlag(imap.FlagSeen)] = struct{}{}
+			mbox.highestModSeq++
+			msg.modSeq = mbox.highestModSeq
 			flagsChanged = true
-			mbox.Mailbox.tracker.QueueMessageFlags(seqNum, msg.uid, msg.flagList(), 0, nil)
+			mbox.Mailbox.tracker.QueueMessageFlags(seqNum, msg.uid, msg.flagList(), msg.modSeq, nil)
 		}
 
 		respWriter := w.CreateMessage(mbox.tracker.EncodeSeqNum(seqNum))
