@@ -236,9 +236,10 @@ type Client struct {
 	// account with sending any other command. It is taken before encMutex.
 	autoIdleMutex commandMutex
 
-	greetingCh   chan struct{}
-	greetingRecv bool
-	greetingErr  error
+	greetingCh        chan struct{}
+	greetingRecv      bool
+	greetingErr       error
+	startTLSOnConnect bool // NewStartTLS will request capabilities after the upgrade
 
 	decCh   chan struct{}
 	decErr  error
@@ -293,6 +294,10 @@ type Client struct {
 //
 // A nil options pointer is equivalent to a zero options value.
 func New(conn net.Conn, options *Options) *Client {
+	return newClient(conn, options, false)
+}
+
+func newClient(conn net.Conn, options *Options, startTLSOnConnect bool) *Client {
 	if options == nil {
 		options = &Options{}
 	}
@@ -317,6 +322,8 @@ func New(conn net.Conn, options *Options) *Client {
 		closeCh:    make(chan struct{}),
 		state:      imap.ConnStateNone,
 		enabled:    make(imap.CapSet),
+
+		startTLSOnConnect: startTLSOnConnect,
 	}
 	go client.read()
 	return client
@@ -340,7 +347,13 @@ func NewStartTLS(conn net.Conn, options *Options) (*Client, error) {
 			"(use DialStartTLS to derive it from the address, or set InsecureSkipVerify to opt out)")
 	}
 
-	client := New(conn, options)
+	client := newClient(conn, options, true)
+	// Preserve a BYE greeting, including its response code and text, before
+	// reader shutdown can fail an attempted STARTTLS with unexpected EOF.
+	if err := client.WaitGreeting(); err != nil {
+		conn.Close()
+		return nil, err
+	}
 	if err := client.startTLS(options.TLSConfig); err != nil {
 		conn.Close()
 		return nil, err
@@ -1893,7 +1906,9 @@ func (c *Client) readResponseData(typ string) error {
 				}
 			}
 			c.greetingRecv = true
-			if c.greetingErr == nil && code != "CAPABILITY" {
+			// STARTTLS has its own post-handshake refresh. An initial
+			// CAPABILITY here could reach the wire before STARTTLS.
+			if c.greetingErr == nil && code != "CAPABILITY" && !c.startTLSOnConnect {
 				c.setCaps(nil) // request initial capabilities
 			}
 			close(c.greetingCh)
@@ -2058,6 +2073,11 @@ func (c *Client) WaitGreeting() error {
 	case <-c.greetingCh:
 		return c.greetingErr
 	case <-c.decCh:
+		// The reader may already have closed both channels. In that case
+		// the greeting still determines the result.
+		if c.greetingRecv {
+			return c.greetingErr
+		}
 		if c.decErr != nil {
 			return fmt.Errorf("got error before greeting: %w", c.decErr)
 		}
