@@ -843,8 +843,16 @@ func (dec *Decoder) ExpectModSequenceValzer(ptr *uint64) bool {
 	return ok
 }
 
+type quotedMode uint8
+
+const (
+	quotedDefault quotedMode = iota
+	quotedAllowStrayQuotes
+	quotedMailbox
+)
+
 func (dec *Decoder) Quoted(ptr *string) bool {
-	return dec.quoted(ptr, false)
+	return dec.quoted(ptr, quotedDefault)
 }
 
 // maxStrayQuotes bounds the recovery in quoted: the malformation seen in the
@@ -852,7 +860,7 @@ func (dec *Decoder) Quoted(ptr *string) bool {
 // bound keeps a hostile peer from making us discard an unbounded run.
 const maxStrayQuotes = 2
 
-func (dec *Decoder) quoted(ptr *string, allowStrayQuotes bool) bool {
+func (dec *Decoder) quoted(ptr *string, mode quotedMode) bool {
 	if !dec.Special('"') {
 		return false
 	}
@@ -876,10 +884,11 @@ func (dec *Decoder) quoted(ptr *string, allowStrayQuotes bool) bool {
 			if !ok {
 				return false
 			}
-			// RFC 9051 §9 permits only DQUOTE and backslash here. Reject
-			// malformed commands instead of silently rewriting a mailbox
-			// name, while retaining tolerance for nonconforming responses.
-			if ch == '\r' || ch == '\n' || (dec.side == ConnSideServer && ch != '"' && ch != '\\') {
+			// RFC 9051 §9 permits only DQUOTE and backslash here. Keep
+			// tolerating other escapes in responses except in mailbox
+			// names, where dropping a backslash can change the mailbox.
+			strict := dec.side == ConnSideServer || mode == quotedMailbox
+			if ch == '\r' || ch == '\n' || (strict && ch != '"' && ch != '\\') {
 				dec.mustUnreadByte()
 				return dec.Expect(false, "quoted-specials")
 			}
@@ -888,7 +897,7 @@ func (dec *Decoder) quoted(ptr *string, allowStrayQuotes bool) bool {
 		sb.WriteByte(ch)
 	}
 
-	if allowStrayQuotes {
+	if mode == quotedAllowStrayQuotes {
 		// A conformant peer always follows the closing quote with a delimiter
 		// (SP, '(', ')', ']' or CRLF), so a '"' here means the peer emitted a
 		// malformed token and the rest of the response would decode against the
@@ -935,7 +944,7 @@ func (dec *Decoder) ExpectNStringAllowStrayQuotes(ptr *string) bool {
 		*ptr = ""
 		return true
 	}
-	if dec.quoted(ptr, true) || dec.Literal(ptr) {
+	if dec.quoted(ptr, quotedAllowStrayQuotes) || dec.Literal(ptr) {
 		return true
 	}
 	return dec.Expect(false, "string")
@@ -944,14 +953,18 @@ func (dec *Decoder) ExpectNStringAllowStrayQuotes(ptr *string) bool {
 // ExpectStringAllowStrayQuotes is ExpectString with the same tolerance as
 // ExpectNStringAllowStrayQuotes.
 func (dec *Decoder) ExpectStringAllowStrayQuotes(ptr *string) bool {
-	if dec.quoted(ptr, true) || dec.Literal(ptr) {
+	if dec.quoted(ptr, quotedAllowStrayQuotes) || dec.Literal(ptr) {
 		return true
 	}
 	return dec.Expect(false, "string")
 }
 
 func (dec *Decoder) ExpectAString(ptr *string) bool {
-	if dec.Quoted(ptr) {
+	return dec.expectAString(ptr, quotedDefault)
+}
+
+func (dec *Decoder) expectAString(ptr *string, mode quotedMode) bool {
+	if dec.quoted(ptr, mode) {
 		return true
 	}
 	if dec.Literal(ptr) {
@@ -1134,7 +1147,7 @@ func (dec *Decoder) DecodeMailbox(name string) (string, error) {
 
 func (dec *Decoder) ExpectMailbox(ptr *string) bool {
 	var name string
-	if !dec.ExpectAString(&name) {
+	if !dec.expectAString(&name, quotedMailbox) {
 		return false
 	}
 	if EqualFoldASCII(name, "INBOX") {
