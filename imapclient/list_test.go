@@ -48,6 +48,32 @@ func TestList(t *testing.T) {
 	}
 }
 
+// From fox.cpp, emersion/go-imap#814, 454b215.
+func TestListDelimiterOnly(t *testing.T) {
+	client, server := newClientServerPair(t, imap.ConnStateAuthenticated)
+	defer client.Close()
+	defer server.Close()
+
+	mailboxes, err := client.List("", "", nil).Collect()
+	if err != nil {
+		t.Fatalf("List() = %v", err)
+	}
+
+	if len(mailboxes) != 1 {
+		t.Fatalf("List() returned %v mailboxes, want 1", len(mailboxes))
+	}
+	mbox := mailboxes[0]
+
+	want := &imap.ListData{
+		Delim:   '/',
+		Mailbox: "",
+		Attrs:   []imap.MailboxAttr{imap.MailboxAttrNoSelect},
+	}
+	if !reflect.DeepEqual(mbox, want) {
+		t.Errorf("got %#v but want %#v", mbox, want)
+	}
+}
+
 // TestListExtendedDataItemGating tests that extended data items (CHILDINFO, OLDNAME)
 // are only sent when appropriate according to RFC 5258.
 func TestListExtendedDataItemGating(t *testing.T) {
