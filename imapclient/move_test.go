@@ -195,3 +195,41 @@ func TestMoveFallbackStopsAfterError(t *testing.T) {
 		})
 	}
 }
+
+// Adapted from Rod Boev's emersion/go-imap#829 (fbb3639). The fallback
+// resolves UIDs first and must still finish STORE before UID EXPUNGE.
+func TestMoveFallbackPreservesStoreClose(t *testing.T) {
+	c, done := newSelectIsolation307Peer(t, "IMAP4rev1 UIDPLUS", nil, func(br *bufio.Reader, conn net.Conn) error {
+		defer conn.Close()
+		for _, step := range []struct{ command, reply string }{
+			{"UID SEARCH UID 7", "* SEARCH 7\r\n%s OK SEARCH completed\r\n"},
+			{`UID COPY 7 "Archive"`, "%s OK [COPYUID 42 7 9] copied\r\n"},
+			{`UID STORE 7 +FLAGS.SILENT (\Deleted)`, "%s OK STORE completed\r\n"},
+			{"UID EXPUNGE 7", "%s OK UID EXPUNGE completed\r\n"},
+		} {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				return err
+			}
+			tag, command, ok := strings.Cut(strings.TrimSuffix(line, "\r\n"), " ")
+			if !ok || command != step.command {
+				return fmt.Errorf("got %q, want tagged %q", line, step.command)
+			}
+			if _, err := fmt.Fprintf(conn, step.reply, tag); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	data, err := c.Move(imap.UIDSetNum(7), "Archive").Wait()
+	if serverErr := <-done; serverErr != nil {
+		t.Fatal(serverErr)
+	}
+	if err != nil {
+		t.Fatalf("Move().Wait() = %v", err)
+	}
+	want := imap.UIDPairRange{Source: imap.UIDRange{Start: 7, Stop: 7}, Dest: imap.UIDRange{Start: 9, Stop: 9}}
+	if data.UIDValidity != 42 || len(data.UIDMapping) != 1 || data.UIDMapping[0] != want {
+		t.Errorf("MoveData = %#v, want UIDVALIDITY 42, source 7, destination 9", data)
+	}
+}
