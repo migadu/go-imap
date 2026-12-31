@@ -1,10 +1,12 @@
 package imapclient_test
 
 import (
+	"bufio"
 	"crypto/tls"
 	"errors"
 	"io"
 	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -69,5 +71,66 @@ func TestWaitGreetingAfterBye(t *testing.T) {
 		if !errors.As(err, &e) || e.Type != imap.StatusResponseTypeBye || e.Text != "maintenance" {
 			t.Fatalf("WaitGreeting returned %v, want BYE maintenance", err)
 		}
+	}
+}
+
+// Adapted from Saurabh's emersion/go-imap#822. A greeting without a
+// capability list must not start a CAPABILITY command ahead of STARTTLS.
+func TestStartTLSWaitsForGreeting(t *testing.T) {
+	for _, tc := range []struct{ name, greeting string }{
+		{"with capabilities", "* OK [CAPABILITY IMAP4rev1 STARTTLS] ready\r\n"},
+		{"without capabilities", "* OK ready\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clientConn, serverConn := net.Pipe()
+			defer serverConn.Close()
+			defer clientConn.Close()
+			if err := serverConn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+
+			errCh := make(chan error, 1)
+			go func() {
+				client, err := imapclient.NewStartTLS(clientConn, &imapclient.Options{
+					TLSConfig:       &tls.Config{ServerName: "mail.example.org"},
+					ResponseTimeout: 3 * time.Second,
+				})
+				if err == nil {
+					client.Close()
+				}
+				errCh <- err
+			}()
+
+			// The client must stay silent until the server has sent its greeting
+			if err := serverConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+				t.Fatal(err)
+			}
+			buf := make([]byte, 64)
+			if n, err := serverConn.Read(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("Read() before greeting = %q, %v, want a timeout", buf[:n], err)
+			}
+			if err := serverConn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := io.WriteString(serverConn, tc.greeting); err != nil {
+				t.Fatalf("failed to write greeting: %v", err)
+			}
+
+			line, err := bufio.NewReader(serverConn).ReadString('\n')
+			if err != nil {
+				t.Fatalf("failed to read command: %v", err)
+			} else if line != "T1 STARTTLS\r\n" {
+				t.Fatalf("got command %q, want STARTTLS", line)
+			}
+
+			if _, err := io.WriteString(serverConn, "T1 NO not available\r\n"); err != nil {
+				t.Fatalf("failed to write response: %v", err)
+			}
+			var e *imap.Error
+			if err := <-errCh; !errors.As(err, &e) || e.Type != imap.StatusResponseTypeNo {
+				t.Fatalf("NewStartTLS() = %v, want the tagged NO", err)
+			}
+		})
 	}
 }
