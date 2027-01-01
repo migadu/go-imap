@@ -1573,7 +1573,7 @@ func (c *Client) readResponseTagged(tag, typ string) (startTLS *startTLSCommand,
 				malformedCode = true
 				break
 			}
-			if cmd, ok := cmd.(*FetchCommand); ok {
+			if cmd, ok := cmd.(*FetchCommand); ok && cmd.conditionalStore {
 				cmd.modified = modified
 			}
 		default: // [SP 1*<any TEXT-CHAR except "]">]

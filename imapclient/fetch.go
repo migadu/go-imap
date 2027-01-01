@@ -240,6 +240,8 @@ type FetchCommand struct {
 	recvSeqSet imap.SeqSet
 	recvUIDSet imap.UIDSet
 
+	conditionalStore bool // STORE with UNCHANGEDSINCE, including explicit zero
+
 	// modified holds the messages reported by a MODIFIED response code
 	// (RFC 7162 §3.1.3) on the tagged completion of a conditional STORE. It is
 	// set by the response reader before the command completes; see
