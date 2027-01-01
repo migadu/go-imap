@@ -848,7 +848,7 @@ type quotedMode uint8
 const (
 	quotedDefault quotedMode = iota
 	quotedAllowStrayQuotes
-	quotedMailbox
+	quotedMailbox // keep the backslash of an invalid escape in a response
 )
 
 func (dec *Decoder) Quoted(ptr *string) bool {
@@ -884,13 +884,18 @@ func (dec *Decoder) quoted(ptr *string, mode quotedMode) bool {
 			if !ok {
 				return false
 			}
-			// RFC 9051 §9 permits only DQUOTE and backslash here. Keep
-			// tolerating other escapes in responses except in mailbox
-			// names, where dropping a backslash can change the mailbox.
-			strict := dec.side == ConnSideServer || mode == quotedMailbox
-			if ch == '\r' || ch == '\n' || (strict && ch != '"' && ch != '\\') {
+			// RFC 9051 §9 permits only DQUOTE and backslash here. Reject
+			// malformed commands instead of silently rewriting a mailbox
+			// name, while retaining tolerance for nonconforming responses.
+			valid := ch == '"' || ch == '\\'
+			if ch == '\r' || ch == '\n' || (dec.side == ConnSideServer && !valid) {
 				dec.mustUnreadByte()
 				return dec.Expect(false, "quoted-specials")
+			}
+			// Without its backslash, the name could be the one of another
+			// mailbox. The peer most likely forgot to escape it.
+			if mode == quotedMailbox && !valid {
+				sb.WriteByte('\\')
 			}
 		}
 
