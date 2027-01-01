@@ -80,20 +80,19 @@ func (c *Conn) handleAppend(tag string, dec *imapwire.Decoder) error {
 	}
 	utf8 := dataExt == "UTF8"
 
-	// Check authentication before querying the user's limit or accepting the literal.
-	// For synchronizing literals, this prevents sending "+ Ready for literal data"
-	// to an unauthenticated client. For non-sync literals, the bytes are already
-	// on the wire and we must still drain them.
-	if err := c.checkState(imap.ConnStateAuthenticated); err != nil {
-		c.drainLiteral(lit, dec, nonSync, utf8)
-		return err
+	// Check authentication before querying the user's limit or accepting
+	// the literal. A bare literal8 also requires BINARY (RFC 3516 §4.4).
+	// IMAP4rev2 includes only BINARY's FETCH items (RFC 9051 Appendix B).
+	err = c.checkState(imap.ConnStateAuthenticated)
+	if err == nil && options.Binary && !c.configuredCaps().Has(imap.CapBinary) {
+		err = newClientBugError("APPEND with a literal8 requires BINARY")
 	}
-
-	// The literal8 APPEND is BINARY's: IMAP4rev2 has only BINARY's FETCH
-	// items (RFC 9051 Appendix B).
-	if options.Binary && !c.configuredCaps().Has(imap.CapBinary) {
-		c.drainLiteral(lit, dec, nonSync, utf8)
-		return newClientBugError("APPEND with a literal8 requires BINARY")
+	if err != nil {
+		if nonSync {
+			c.drainLiteral(lit, dec, nonSync, utf8)
+			return c.appendBad(err, lit.Size())
+		}
+		return err
 	}
 
 	appendLimit := int64(defaultAppendLimit)
@@ -114,7 +113,7 @@ func (c *Conn) handleAppend(tag string, dec *imapwire.Decoder) error {
 		}
 	}
 
-	if err := c.acceptLiteral(lit.Size(), nonSync); err != nil {
+	if err := c.acceptLiteralWithCode(lit.Size(), nonSync, imap.ResponseCodeTooBig); err != nil {
 		c.drainLiteral(lit, dec, nonSync, utf8)
 		return err
 	}
@@ -141,6 +140,15 @@ func (c *Conn) handleAppend(tag string, dec *imapwire.Decoder) error {
 		return err
 	}
 	return c.writeAppendOK(tag, data)
+}
+
+// Even when another error makes APPEND invalid, a tagged BAD must
+// include TOOBIG if any non-synchronizing literal exceeded LITERAL-.
+func (c *Conn) appendBad(original error, largestNonSync int64) error {
+	if err := c.acceptLiteralWithCode(largestNonSync, true, imap.ResponseCodeTooBig); err != nil {
+		return err
+	}
+	return original
 }
 
 // appendLiteralReader withholds the final octet until the command suffix is

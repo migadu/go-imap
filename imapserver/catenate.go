@@ -83,8 +83,9 @@ func (c *Conn) handleAppendCatenate(tag string, dec *imapwire.Decoder, sess Sess
 		// As for a plain APPEND, what the client sent of the command is read
 		// first. Nothing is appended, so no APPEND limit applies: only what
 		// may be read for nothing.
-		(&catenateReader{conn: c, dec: dec}).drain()
-		return err
+		parts := &catenateReader{conn: c, dec: dec}
+		parts.drain()
+		return c.appendBad(err, parts.largestNonSync)
 	}
 
 	limit := int64(defaultAppendLimit)
@@ -164,6 +165,8 @@ type catenateReader struct {
 	limit    int64
 	textSize int64
 	numParts int
+	// LITERAL- applies per literal, including during a pre-login drain.
+	largestNonSync int64
 	// lit is the literal of the TEXT part last returned.
 	lit *imapwire.LiteralReader
 	// done is set once the closing parenthesis and the CRLF have been read.
@@ -217,6 +220,7 @@ func (r *catenateReader) drain() {
 			return errCatenateStopped
 		}
 		r.textSize += size
+		r.largestNonSync = max(r.largestNonSync, size)
 		return checkBuffered(size, nonSync)
 	}
 	defer func() { r.dec.CheckBufferedLiteralFunc = checkBuffered }()
@@ -316,6 +320,7 @@ func (r *catenateReader) nextText() (*CatenatePart, error) {
 			r.stopped = true
 			return nil, errCatenateStopped
 		}
+		r.largestNonSync = max(r.largestNonSync, lit.Size())
 		r.lit = lit
 		return &CatenatePart{Text: lit}, nil
 	}
@@ -333,7 +338,7 @@ func (r *catenateReader) nextText() (*CatenatePart, error) {
 		return nil, tooBig
 	}
 
-	if err := r.conn.acceptLiteral(lit.Size(), nonSync); err != nil {
+	if err := r.conn.acceptLiteralWithCode(lit.Size(), nonSync, imap.ResponseCodeTooBig); err != nil {
 		if nonSync {
 			// On the wire whatever the answer; within the limit, so read it.
 			r.lit = lit
