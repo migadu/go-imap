@@ -135,6 +135,10 @@ type Conn struct {
 
 	// NOTIFY (RFC 5465) pump state. notifyStop/notifyDone are non-nil while a
 	// SessionNotify.NotifyPoll goroutine is running for this connection.
+	//
+	// notifyMutex is taken with the response encoder held (see
+	// UpdateWriter.WriteNotificationOverflow). Nothing may write a response or
+	// call into the session while holding it.
 	notifyMutex sync.Mutex
 	notifyStop  chan struct{}
 	notifyDone  chan error
@@ -1362,7 +1366,8 @@ func (c *Conn) setNotifySelectedEvents(options *imap.NotifyOptions, fetchWriterO
 
 // resetNotifySelectedEvents restores the pre-NOTIFY behaviour. It is called
 // when the session is torn down (UNAUTHENTICATE), since the watch belongs to
-// the authenticated session rather than to the connection.
+// the authenticated session rather than to the connection, and on a
+// notification overflow, with the response encoder held.
 func (c *Conn) resetNotifySelectedEvents() {
 	c.notifyMutex.Lock()
 	c.notifyUsed = false
@@ -1549,6 +1554,10 @@ func (w *UpdateWriter) WriteMetadata(mailbox string, entries []string) error {
 // the client's sequence numbers permanently stale, with no way for the server
 // to recover on its own. The client has been told its notifications are off,
 // and it gets a consistent view instead of a frozen one.
+//
+// Those events are reported again before the response is written, so
+// Session.Poll can be called while this method is still writing. What it
+// reports reaches the client after the response.
 func (w *UpdateWriter) WriteNotificationOverflow() error {
 	enc := newResponseEncoder(w.conn)
 	defer enc.end()
