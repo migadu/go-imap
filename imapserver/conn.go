@@ -1550,15 +1550,17 @@ func (w *UpdateWriter) WriteMetadata(mailbox string, entries []string) error {
 // to recover on its own. The client has been told its notifications are off,
 // and it gets a consistent view instead of a frozen one.
 func (w *UpdateWriter) WriteNotificationOverflow() error {
-	if err := w.conn.writeStatusResp("", &imap.StatusResponse{
+	enc := newResponseEncoder(w.conn)
+	defer enc.end()
+	// Resume ordinary delivery before the client can see the response, as it
+	// may send its next command right away. The updates this releases can't
+	// overtake the response, since writing them requires the encoder.
+	w.conn.resetNotifySelectedEvents()
+	return writeStatusResp(enc.Encoder, "", &imap.StatusResponse{
 		Type: imap.StatusResponseTypeOK,
 		Code: imap.ResponseCodeNotificationOverflow,
 		Text: "Notifications disabled",
-	}); err != nil {
-		return err
-	}
-	w.conn.resetNotifySelectedEvents()
-	return nil
+	})
 }
 
 // FetchWriter returns a writer for unsolicited FETCH responses. It is used
