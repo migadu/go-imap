@@ -51,6 +51,7 @@ func TestQResyncSelectPreservesPreClosedUpdates(t *testing.T) {
 					Session: mem.NewSession(),
 					trigger: make(chan struct{}),
 					written: make(chan struct{}),
+					settled: make(chan struct{}),
 				}
 				base.watermark.Store(3)
 				sess = &gatedStatusBoundarySession{
@@ -152,6 +153,7 @@ func TestQResyncSelectPreservesPreClosedUpdates(t *testing.T) {
 		case <-time.After(500 * time.Millisecond):
 			t.Errorf("UnilateralDataHandler.Fetch was never called; pre-CLOSED INBOX FETCH update was swallowed by pending QRESYNC SelectCommand and wiped on [CLOSED]")
 		}
+		sess.requireWrittenOnce(t, c)
 	})
 
 	t.Run("standalone_QRESYNC_SELECT_delivers_pre_CLOSED_Exists_Fetch_and_Vanished_count", func(t *testing.T) {

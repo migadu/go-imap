@@ -101,6 +101,26 @@ func (s *closeSelectBoundarySession) waitWritten() bool {
 	}
 }
 
+// requireWrittenOnce fails the test unless the session wrote its flag update
+// exactly once. A test calls it at the end of its scenario, on a session built
+// with settled. The server has then stopped every NotifyPoll call but the one
+// it started after the last change of the selected mailbox, and that call is
+// the last one which could write the update again. requireWrittenOnce waits
+// for it to get past the trigger before it reads the count.
+func (s *closeSelectBoundarySession) requireWrittenOnce(t *testing.T, c *imapclient.Client) {
+	t.Helper()
+	select {
+	case <-s.settled:
+	case <-c.Closed():
+		t.Fatalf("the connection was closed at the end of the scenario; the flag update was written %d time(s), want 1", s.writes.Load())
+	case <-time.After(closeSelectBoundaryTimeout):
+		t.Fatalf("NotifyPoll, started again after the last command, did not get past the trigger; the flag update was written %d time(s), want 1", s.writes.Load())
+	}
+	if n := s.writes.Load(); n != 1 {
+		t.Errorf("the flag update was written %d time(s), want 1", n)
+	}
+}
+
 // waitStatusEntered waits for a session which gates STATUS to signal that
 // the command has reached it, and reports whether it did. Like waitWritten,
 // it gives up after closeSelectBoundaryTimeout.
@@ -131,6 +151,7 @@ func TestPR254_PipelinedCloseBeforeSelectLeaksAndDropsData(t *testing.T) {
 					Session: mem.NewSession(),
 					trigger: make(chan struct{}),
 					written: make(chan struct{}),
+					settled: make(chan struct{}),
 				}
 				sess.watermark.Store(3)
 				return sess, nil, nil
@@ -224,6 +245,7 @@ func TestPR254_PipelinedCloseBeforeSelectLeaksAndDropsData(t *testing.T) {
 		if len(data.Modified) != 0 {
 			t.Errorf("Select(Archive).Modified = %+v, want empty (leaked from INBOX across CLOSE)", data.Modified)
 		}
+		sess.requireWrittenOnce(t, c)
 	})
 
 	t.Run("deterministic_CLOSE_then_SELECT_leaks_HighestModSeq_and_Modified", func(t *testing.T) {
@@ -574,6 +596,7 @@ func TestSameMailboxReSelectWithClosedDeliversPreClosedUpdates(t *testing.T) {
 					Session: mem.NewSession(),
 					trigger: make(chan struct{}),
 					written: make(chan struct{}),
+					settled: make(chan struct{}),
 				}
 				base.watermark.Store(3)
 				sess = &gatedStatusSelectSession{
@@ -677,6 +700,7 @@ func TestSameMailboxReSelectWithClosedDeliversPreClosedUpdates(t *testing.T) {
 		case <-time.After(500 * time.Millisecond):
 			t.Errorf("pre-CLOSED INBOX FETCH update was dropped on same-mailbox re-SELECT")
 		}
+		sess.requireWrittenOnce(t, c)
 	})
 
 	t.Run("server_omitting_CLOSED_on_same_mailbox_reselect_retains_SelectData", func(t *testing.T) {
