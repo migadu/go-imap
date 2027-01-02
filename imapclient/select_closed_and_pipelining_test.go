@@ -24,7 +24,12 @@ type gatedStatusBoundarySession struct {
 
 func (s *gatedStatusBoundarySession) Status(ctx context.Context, mailbox string, options *imap.StatusOptions) (*imap.StatusData, error) {
 	close(s.inStatus)
-	<-s.releaseStatus
+	// The connection's context ends the wait if the test never releases STATUS.
+	select {
+	case <-s.releaseStatus:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	return s.closeSelectBoundarySession.Status(ctx, mailbox, options)
 }
 
@@ -46,6 +51,7 @@ func TestQResyncSelectPreservesPreClosedUpdates(t *testing.T) {
 					Session: mem.NewSession(),
 					trigger: make(chan struct{}),
 					written: make(chan struct{}),
+					settled: make(chan struct{}),
 				}
 				base.watermark.Store(3)
 				sess = &gatedStatusBoundarySession{
@@ -118,14 +124,19 @@ func TestQResyncSelectPreservesPreClosedUpdates(t *testing.T) {
 		}
 
 		statusCmd := c.Status("Archive", &imap.StatusOptions{NumMessages: true})
-		<-sess.inStatus
+		if !waitStatusEntered(sess.inStatus) {
+			t.Fatal("STATUS did not reach the session")
+		}
 		selectCmd := c.Select("Archive", &imap.SelectOptions{
 			QResync: &imap.QResyncData{UIDValidity: 2, ModSeq: 1},
 		})
 
 		close(sess.trigger)
-		<-sess.written
+		written := sess.waitWritten()
 		close(sess.releaseStatus)
+		if !written {
+			t.Fatal("NotifyPoll did not write the INBOX flag update")
+		}
 
 		if _, err := statusCmd.Wait(); err != nil {
 			t.Fatalf("STATUS: %v", err)
@@ -142,6 +153,7 @@ func TestQResyncSelectPreservesPreClosedUpdates(t *testing.T) {
 		case <-time.After(500 * time.Millisecond):
 			t.Errorf("UnilateralDataHandler.Fetch was never called; pre-CLOSED INBOX FETCH update was swallowed by pending QRESYNC SelectCommand and wiped on [CLOSED]")
 		}
+		sess.requireWrittenOnce(t, c)
 	})
 
 	t.Run("standalone_QRESYNC_SELECT_delivers_pre_CLOSED_Exists_Fetch_and_Vanished_count", func(t *testing.T) {

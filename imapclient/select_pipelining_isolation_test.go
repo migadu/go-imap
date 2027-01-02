@@ -22,6 +22,11 @@ type closeSelectBoundarySession struct {
 	fired     atomic.Bool
 	trigger   chan struct{}
 	written   chan struct{}
+	// writes counts the flag updates written. settled, if set, takes a value
+	// from each NotifyPoll call which got past the trigger, once the call has
+	// written the update or left it alone.
+	writes  atomic.Int32
+	settled chan struct{}
 }
 
 func (s *closeSelectBoundarySession) HighestModSeq() uint64 {
@@ -32,14 +37,20 @@ func (s *closeSelectBoundarySession) SetNotify(context.Context, *imap.NotifyOpti
 	return nil
 }
 
-func (s *closeSelectBoundarySession) NotifyPoll(ctx context.Context, w *imapserver.UpdateWriter, stop <-chan struct{}) error {
-	if !s.fired.CompareAndSwap(false, true) {
-		select {
-		case <-ctx.Done():
-		case <-stop:
-		}
-		return nil
+// Status holds the command until NotifyPoll has written the flag update. The
+// server stops NotifyPoll when it reaches a pipelined CLOSE or SELECT, so a
+// STATUS answered earlier would let it get there before the update is
+// written, and the update would not reach the client while INBOX is selected.
+func (s *closeSelectBoundarySession) Status(ctx context.Context, mailbox string, options *imap.StatusOptions) (*imap.StatusData, error) {
+	select {
+	case <-s.written:
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
+	return s.Session.Status(ctx, mailbox, options)
+}
+
+func (s *closeSelectBoundarySession) NotifyPoll(ctx context.Context, w *imapserver.UpdateWriter, stop <-chan struct{}) error {
 	select {
 	case <-ctx.Done():
 		return nil
@@ -47,15 +58,82 @@ func (s *closeSelectBoundarySession) NotifyPoll(ctx context.Context, w *imapserv
 		return nil
 	case <-s.trigger:
 	}
-	if err := w.WriteMessageFlags(1, 1, []imap.Flag{imap.FlagSeen}, 10); err != nil {
-		return err
+	// The server stops NotifyPoll and starts it again around every change of
+	// the selected mailbox. The one write is claimed only when it is made, so
+	// a call stopped before the trigger leaves it to the next one.
+	if s.fired.CompareAndSwap(false, true) {
+		if err := w.WriteMessageFlags(1, 1, []imap.Flag{imap.FlagSeen}, 10); err != nil {
+			return err
+		}
+		s.writes.Add(1)
+		close(s.written)
 	}
-	close(s.written)
+	if s.settled != nil {
+		select {
+		case s.settled <- struct{}{}:
+		case <-ctx.Done():
+			return nil
+		case <-stop:
+			return nil
+		}
+	}
 	select {
 	case <-ctx.Done():
 	case <-stop:
 	}
 	return nil
+}
+
+// closeSelectBoundaryTimeout bounds every wait of a test on a
+// closeSelectBoundarySession: for the flag update to be written, for STATUS
+// to reach a session which gates it, and for a NotifyPoll call which the
+// server started again to get past the trigger. Some tests also bound their
+// wait for the update to reach the client's Fetch handler with it. It is only
+// reached when what a test waits for never happens.
+const closeSelectBoundaryTimeout = 10 * time.Second
+
+// waitWritten waits for NotifyPoll to write the flag update and reports
+// whether it did, so that a test fails when the update is never written
+// and does not block.
+func (s *closeSelectBoundarySession) waitWritten() bool {
+	select {
+	case <-s.written:
+		return true
+	case <-time.After(closeSelectBoundaryTimeout):
+		return false
+	}
+}
+
+// requireWrittenOnce fails the test unless the session wrote its flag update
+// exactly once. A test calls it at the end of its scenario, on a session built
+// with settled. The server has then stopped every NotifyPoll call but the one
+// it started after the last change of the selected mailbox, and that call is
+// the last one which could write the update again. requireWrittenOnce waits
+// for it to get past the trigger before it reads the count.
+func (s *closeSelectBoundarySession) requireWrittenOnce(t *testing.T, c *imapclient.Client) {
+	t.Helper()
+	select {
+	case <-s.settled:
+	case <-c.Closed():
+		t.Fatalf("the connection was closed at the end of the scenario; the flag update was written %d time(s), want 1", s.writes.Load())
+	case <-time.After(closeSelectBoundaryTimeout):
+		t.Fatalf("NotifyPoll, started again after the last command, did not get past the trigger; the flag update was written %d time(s), want 1", s.writes.Load())
+	}
+	if n := s.writes.Load(); n != 1 {
+		t.Errorf("the flag update was written %d time(s), want 1", n)
+	}
+}
+
+// waitStatusEntered waits for a session which gates STATUS to signal that
+// the command has reached it, and reports whether it did. Like waitWritten,
+// it gives up after closeSelectBoundaryTimeout.
+func waitStatusEntered(inStatus <-chan struct{}) bool {
+	select {
+	case <-inStatus:
+		return true
+	case <-time.After(closeSelectBoundaryTimeout):
+		return false
+	}
 }
 
 func TestPR254_PipelinedCloseBeforeSelectLeaksAndDropsData(t *testing.T) {
@@ -76,6 +154,7 @@ func TestPR254_PipelinedCloseBeforeSelectLeaksAndDropsData(t *testing.T) {
 					Session: mem.NewSession(),
 					trigger: make(chan struct{}),
 					written: make(chan struct{}),
+					settled: make(chan struct{}),
 				}
 				sess.watermark.Store(3)
 				return sess, nil, nil
@@ -100,10 +179,15 @@ func TestPR254_PipelinedCloseBeforeSelectLeaksAndDropsData(t *testing.T) {
 		go srv.Serve(ln)
 
 		var unilateralFetchCount atomic.Int32
+		unilateralFetchCalled := make(chan struct{}, 1)
 		c, err := imapclient.DialInsecure(ln.Addr().String(), &imapclient.Options{
 			UnilateralDataHandler: &imapclient.UnilateralDataHandler{
 				Fetch: func(*imapclient.FetchMessageData) {
 					unilateralFetchCount.Add(1)
+					select {
+					case unilateralFetchCalled <- struct{}{}:
+					default:
+					}
 				},
 			},
 		})
@@ -152,7 +236,9 @@ func TestPR254_PipelinedCloseBeforeSelectLeaksAndDropsData(t *testing.T) {
 		selectCmd := c.Select("Archive", &imap.SelectOptions{CondStore: true})
 
 		close(sess.trigger)
-		<-sess.written
+		if !sess.waitWritten() {
+			t.Fatal("NotifyPoll did not write the INBOX flag update")
+		}
 
 		if _, err := statusCmd.Wait(); err != nil {
 			t.Fatalf("STATUS: %v", err)
@@ -167,6 +253,22 @@ func TestPR254_PipelinedCloseBeforeSelectLeaksAndDropsData(t *testing.T) {
 		if len(data.Modified) != 0 {
 			t.Errorf("Select(Archive).Modified = %+v, want empty (leaked from INBOX across CLOSE)", data.Modified)
 		}
+
+		// The flag update reached the client with INBOX selected and no
+		// pending command it could belong to, so it is for the Fetch handler.
+		// The client calls the handler on a goroutine of its own, which can
+		// still be on its way when SELECT completes.
+		select {
+		case <-unilateralFetchCalled:
+			// A second call could still be on its way here. It would take a
+			// second write, which requireWrittenOnce can't miss.
+			if n := unilateralFetchCount.Load(); n != 1 {
+				t.Errorf("UnilateralDataHandler.Fetch calls = %d, want 1", n)
+			}
+		case <-time.After(closeSelectBoundaryTimeout):
+			t.Errorf("UnilateralDataHandler.Fetch was never called; the INBOX flag update written before CLOSE was dropped")
+		}
+		sess.requireWrittenOnce(t, c)
 	})
 
 	t.Run("deterministic_CLOSE_then_SELECT_leaks_HighestModSeq_and_Modified", func(t *testing.T) {
@@ -490,7 +592,12 @@ type gatedStatusSelectSession struct {
 
 func (s *gatedStatusSelectSession) Status(ctx context.Context, mailbox string, options *imap.StatusOptions) (*imap.StatusData, error) {
 	close(s.inStatus)
-	<-s.releaseStatus
+	// The connection's context ends the wait if the test never releases STATUS.
+	select {
+	case <-s.releaseStatus:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	return s.closeSelectBoundarySession.Status(ctx, mailbox, options)
 }
 
@@ -512,6 +619,7 @@ func TestSameMailboxReSelectWithClosedDeliversPreClosedUpdates(t *testing.T) {
 					Session: mem.NewSession(),
 					trigger: make(chan struct{}),
 					written: make(chan struct{}),
+					settled: make(chan struct{}),
 				}
 				base.watermark.Store(3)
 				sess = &gatedStatusSelectSession{
@@ -585,15 +693,20 @@ func TestSameMailboxReSelectWithClosedDeliversPreClosedUpdates(t *testing.T) {
 		}
 
 		statusCmd := c.Status("Archive", &imap.StatusOptions{NumMessages: true})
-		<-sess.inStatus
+		if !waitStatusEntered(sess.inStatus) {
+			t.Fatal("STATUS did not reach the session")
+		}
 		reselectCmd := c.Select("INBOX", &imap.SelectOptions{
 			ReadOnly: true,
 			QResync:  &imap.QResyncData{UIDValidity: sel1.UIDValidity, ModSeq: sel1.HighestModSeq},
 		})
 
 		close(sess.trigger)
-		<-sess.written
+		written := sess.waitWritten()
 		close(sess.releaseStatus)
+		if !written {
+			t.Fatal("NotifyPoll did not write the INBOX flag update")
+		}
 
 		if _, err := statusCmd.Wait(); err != nil {
 			t.Fatalf("STATUS: %v", err)
@@ -610,6 +723,7 @@ func TestSameMailboxReSelectWithClosedDeliversPreClosedUpdates(t *testing.T) {
 		case <-time.After(500 * time.Millisecond):
 			t.Errorf("pre-CLOSED INBOX FETCH update was dropped on same-mailbox re-SELECT")
 		}
+		sess.requireWrittenOnce(t, c)
 	})
 
 	t.Run("server_omitting_CLOSED_on_same_mailbox_reselect_retains_SelectData", func(t *testing.T) {

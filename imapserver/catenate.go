@@ -116,9 +116,6 @@ func (c *Conn) handleAppendCatenate(tag string, dec *imapwire.Decoder, sess Sess
 		return appendErr
 	}
 
-	if err := c.poll("APPEND"); err != nil {
-		return err
-	}
 	return c.writeAppendOK(tag, data)
 }
 

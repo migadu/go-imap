@@ -84,11 +84,37 @@ type Session interface {
 	// responses must not be written then: see UpdateWriter.FetchAllowed.
 	//
 	// With the NOTIFY extension (RFC 5465) in use, the library does not call
-	// Poll at all when the client's watch disables message events for the
-	// selected mailbox (a watch without a SELECTED specifier, or NOTIFY NONE);
-	// see SessionNotify for the events the backend itself must filter, and
-	// SessionNotify.NotifyPoll for how the backend keeps the queue that builds
-	// up behind such a watch bounded.
+	// Poll when the client's watch disables message events for the selected
+	// mailbox (a watch without a SELECTED specifier, or NOTIFY NONE), except
+	// for the commands named below; see SessionNotify for the events the
+	// backend itself must filter, and SessionNotify.NotifyPoll for how the
+	// backend keeps the queue that builds up behind such a watch bounded.
+	//
+	// EXPUNGE and UID EXPUNGE call Poll under any watch: each message they
+	// removed has to be reported before their tagged OK (RFC 9051 section
+	// 6.4.3, RFC 4315 section 2.1). Updates are delivered in order, so whatever
+	// else is pending is reported along with them, apart from the flag changes
+	// which the watch leaves out (w.FlagChangeAllowed).
+	//
+	// Every NOTIFY command whose SetNotify call returned nil calls Poll as
+	// well, for the changes accumulated so far, whatever the new watch asks for
+	// (RFC 5465 section 3.1: NOTIFY SET implies an implicit NOOP). That call
+	// allows expunges, and its w.FlagChangeAllowed reports true, so everything
+	// pending is to be written. It runs once SetNotify has installed the watch,
+	// and before NotifyPoll is started for it. Its result decides whether the
+	// command succeeds: an error is answered with a tagged NO, or with what an
+	// *imap.Error asks for. The watch which SetNotify accepted stays installed
+	// all the same: the library applies its filter to the commands which
+	// follow, and starts NotifyPoll for it.
+	//
+	// Poll can be called twice at the sync point of one command. If a
+	// notification overflow is declared once the sync point has started, and
+	// its response gets ahead of the tagged OK, the sync point runs once more:
+	// the updates which the overflow releases have to precede the tagged OK
+	// (see UpdateWriter.WriteNotificationOverflow). The second call is not
+	// subject to the watch, which the overflow has ended, and allowExpunge is
+	// what it was for the first. Both are in addition to the call which
+	// precedes UID FETCH, so one UID FETCH can call Poll three times.
 	Poll(ctx context.Context, w *UpdateWriter, allowExpunge bool) error
 
 	// Idle continuously delivers updates until stop is closed.
@@ -310,8 +336,9 @@ type SessionNotify interface {
 	// specifier may be reported for the selected mailbox; omitting that
 	// specifier "is the same as specifying SELECTED NONE" (RFC 5465 section
 	// 3.1). The library enforces this for the per-command sync points (it
-	// skips Session.Poll, and drops unrequested flag updates), but the
-	// backend must not push such updates from NotifyPoll or Idle either.
+	// skips Session.Poll, with the exceptions listed there, and drops
+	// unrequested flag updates), but the backend must not push such updates
+	// from NotifyPoll or Idle either.
 	//
 	// EXPUNGE/VANISHED updates for the selected mailbox must only be
 	// delivered while w.ExpungeAllowed() reports true (and, with
@@ -319,19 +346,41 @@ type SessionNotify interface {
 	// most backends simply leave delayed expunges queued for the regular
 	// per-command Poll).
 	//
-	// NotifyPoll is started after every successful NOTIFY command, NOTIFY NONE
-	// included. While message events for the selected mailbox are suppressed
-	// — by NOTIFY NONE or by a watch without a SELECTED specifier — its
-	// updates cannot be delivered and stay queued (SessionTracker.QueuedUpdates
-	// for a tracker-based backend), and no per-command Poll gives the backend
-	// a look at that queue; NotifyPoll is where a backend bounds it, by
-	// declaring a notification overflow with w.WriteNotificationOverflow once
-	// the queue grows past a limit of its choosing, and returning nil. A
-	// backend with nothing left to do — e.g. after that overflow — may return
-	// nil promptly: the connection stays up. The library may still invoke
-	// NotifyPoll again (it restarts the pump around every change of the
+	// The library calls NotifyPoll once the tagged OK of the NOTIFY command has
+	// been written, so that a notification overflow declared for the new watch
+	// follows the response which installs it. Events raised after SetNotify
+	// returned belong to the watch: the backend must keep them until NotifyPoll
+	// runs, as it must while the pump is stopped around a change of the
+	// selected mailbox.
+	//
+	// NotifyPoll is started for every NOTIFY command whose SetNotify call
+	// returned nil, NOTIFY NONE included. That is every successful NOTIFY
+	// command, and also one which fails after SetNotify, at its Poll call (see
+	// Session.Poll): the backend has the watch all the same. NotifyPoll is then
+	// started without waiting for the tagged response of the command.
+	//
+	// While message events for the selected mailbox are suppressed, by NOTIFY
+	// NONE or by a watch without a SELECTED specifier, its updates cannot be
+	// delivered and stay queued (SessionTracker.QueuedUpdates for a
+	// tracker-based backend). The Poll call of the NOTIFY command which
+	// installed the watch has emptied that queue. Of the commands that follow,
+	// only EXPUNGE, UID EXPUNGE and another NOTIFY call Poll (see Session.Poll),
+	// and the client need not send any of them, so NotifyPoll is where a
+	// backend bounds the queue. Once it grows past a limit of its choosing, the
+	// backend drops its watch, declares a notification overflow with
+	// w.WriteNotificationOverflow, in that order (see there), and returns nil.
+	// A backend with nothing left to do, for example after that overflow, may
+	// return nil promptly: the connection stays up. The library may still
+	// invoke NotifyPoll again (it restarts the pump around every change of the
 	// selected mailbox), so the backend must keep returning promptly until a
 	// new watch is installed with SetNotify.
+	//
+	// The flag updates queued under a watch which reports message events for
+	// the selected mailbox but not FlagChange have nothing written for them
+	// when they are delivered under that watch, and should not count towards
+	// that limit: a tracker-based backend removes them from NotifyPoll with
+	// SessionTracker.DiscardMessageFlags (see there, also for the two cases in
+	// which they would still have been written).
 	NotifyPoll(ctx context.Context, w *UpdateWriter, stop <-chan struct{}) error
 }
 

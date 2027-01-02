@@ -135,6 +135,10 @@ type Conn struct {
 
 	// NOTIFY (RFC 5465) pump state. notifyStop/notifyDone are non-nil while a
 	// SessionNotify.NotifyPoll goroutine is running for this connection.
+	//
+	// notifyMutex is taken with the response encoder held (see
+	// UpdateWriter.WriteNotificationOverflow and pollForTaggedOK). Nothing may
+	// write a response or call into the session while holding it.
 	notifyMutex sync.Mutex
 	notifyStop  chan struct{}
 	notifyDone  chan error
@@ -156,6 +160,13 @@ type Conn struct {
 	// MessageNew fetch-att list of the installed watch, so unsolicited FETCH
 	// responses use the data-item names the client asked for.
 	notifyFetchWriterOptions *fetchWriterOptions
+
+	// notifyOverflows counts the notification overflows declared on this
+	// connection. Each ends the filter above while the response encoder is
+	// held, so a command holding the encoder for its tagged OK can tell whether
+	// the filter its sync point ran under is still in place (see
+	// pollForTaggedOK). Guarded by notifyMutex.
+	notifyOverflows uint64
 
 	// activeCmd is the name of the command currently being processed by the
 	// command goroutine ("" between commands). The NOTIFY pump consults it to
@@ -811,6 +822,7 @@ func (c *Conn) readCommand(dec *imapwire.Decoder) (err error) {
 
 	var (
 		resp    *imap.StatusResponse
+		enc     *responseEncoder // held from the sync point on, if there is one
 		imapErr *imap.Error
 		decErr  *imapwire.DecoderExpectError
 	)
@@ -826,8 +838,9 @@ func (c *Conn) readCommand(dec *imapwire.Decoder) (err error) {
 		// unsolicited FETCH is often the very flag change that made the STORE
 		// fail its precondition.
 		if imapErr.Type == imap.StatusResponseTypeOK {
-			if err := c.poll(name); err != nil {
-				return c.finishBye(err, wasCondStore)
+			var pollErr error
+			if enc, pollErr = c.pollForTaggedOK(name); pollErr != nil {
+				return c.finishBye(pollErr, wasCondStore)
 			}
 		}
 	} else if errors.As(err, &decErr) {
@@ -856,15 +869,18 @@ func (c *Conn) readCommand(dec *imapwire.Decoder) (err error) {
 		// session is finished (the selected mailbox changed UIDVALIDITY or was
 		// deleted), and its error bypasses the mapping above — so route it
 		// through finishBye too, or a BYE there reaches the client as a bare EOF.
-		if err := c.poll(name); err != nil {
-			return c.finishBye(err, wasCondStore)
+		var pollErr error
+		if enc, pollErr = c.pollForTaggedOK(name); pollErr != nil {
+			return c.finishBye(pollErr, wasCondStore)
 		}
 		resp = &imap.StatusResponse{
 			Type: imap.StatusResponseTypeOK,
 			Text: fmt.Sprintf("%v completed", name),
 		}
 	}
-	enc := newResponseEncoder(c)
+	if enc == nil {
+		enc = newResponseEncoder(c)
+	}
 	defer enc.end()
 	if err := enc.prepareTaggedResponse(tag, resp, wasCondStore, wasSelected); err != nil {
 		return err
@@ -1135,7 +1151,21 @@ func (c *Conn) poll(cmd string) error {
 	// whatever else the queue holds: updates are sequence-numbered, so a later
 	// EXPUNGE cannot be reported without the earlier ones that shift the
 	// numbering.
-	if !expungeReportingCmd(cmd) && !c.notifySelectedMessageEventsEnabled() {
+	//
+	// Nor does it cover the changes which are pending when the filter is
+	// installed. RFC 5465 §3.1: "A successful NOTIFY SET command MUST cause the
+	// server to immediately return any accumulated changes to the currently
+	// selected mailbox (if any), such as flag changes and new or expunged
+	// messages. Thus, a successful NOTIFY SET command implies an implicit NOOP
+	// command." The sync point of NOTIFY, which handleNotify calls once the new
+	// filter is in place, therefore always runs, and its writer is exempt from
+	// the filter (see UpdateWriter.FlagChangeAllowed). The client would never be
+	// told of these changes otherwise, as every later command holds them back.
+	// NOTIFY NONE is treated alike. The RFC does not ask for that, but the
+	// responses are legal while any command is in progress, and the queue that
+	// NONE starts to hold back is empty to begin with.
+	accumulated := cmd == "NOTIFY"
+	if !accumulated && !expungeReportingCmd(cmd) && !c.notifySelectedMessageEventsEnabled() {
 		return nil
 	}
 
@@ -1150,8 +1180,48 @@ func (c *Conn) poll(cmd string) error {
 		allowExpunge = false
 	}
 
-	w := &UpdateWriter{conn: c, allowExpunge: allowExpunge}
+	w := &UpdateWriter{conn: c, allowExpunge: allowExpunge, unfiltered: accumulated}
 	return c.session.Poll(c.ctx, w, allowExpunge)
+}
+
+// pollForTaggedOK runs the sync point of a command that completed successfully
+// and returns the response encoder to write its tagged OK with. The caller
+// releases the encoder.
+//
+// After a notification overflow every command reports the pending updates at
+// its end again (see UpdateWriter.WriteNotificationOverflow). poll decides
+// whether to hold them back before the encoder is taken, so the overflow
+// response can get in between. The client would then read it followed by a
+// tagged OK without the updates it has released, and take its view of the
+// mailbox for current.
+//
+// An overflow ends the filter while holding the encoder, which makes a check
+// under the encoder final: nothing can be declared until the tagged OK is
+// written. If an overflow was declared since the sync point started, the sync
+// point runs again. The encoder is released for that, as Session.Poll writes
+// through it.
+//
+// It runs again once, whatever is declared meanwhile. A filter is only
+// installed by a NOTIFY command, on this goroutine, so after the first overflow
+// the connection has none until this command has completed. The second pass
+// runs without a filter, and a further overflow has nothing left to release.
+//
+// The count is read before the first pass, not after it: an overflow declared
+// while Session.Poll is running ends the filter which that call was made under.
+func (c *Conn) pollForTaggedOK(cmd string) (*responseEncoder, error) {
+	overflows := c.notifyOverflowCount()
+	if err := c.poll(cmd); err != nil {
+		return nil, err
+	}
+	enc := newResponseEncoder(c)
+	if c.notifyOverflowCount() == overflows {
+		return enc, nil
+	}
+	enc.end()
+	if err := c.poll(cmd); err != nil {
+		return nil, err
+	}
+	return newResponseEncoder(c), nil
 }
 
 // announceMessages reports pending new messages before UID FETCH runs. A UID can
@@ -1362,13 +1432,38 @@ func (c *Conn) setNotifySelectedEvents(options *imap.NotifyOptions, fetchWriterO
 
 // resetNotifySelectedEvents restores the pre-NOTIFY behaviour. It is called
 // when the session is torn down (UNAUTHENTICATE), since the watch belongs to
-// the authenticated session rather than to the connection.
+// the authenticated session rather than to the connection. For a notification
+// overflow see notifyOverflow.
 func (c *Conn) resetNotifySelectedEvents() {
 	c.notifyMutex.Lock()
+	c.resetNotifySelectedEventsLocked()
+	c.notifyMutex.Unlock()
+}
+
+// resetNotifySelectedEventsLocked is resetNotifySelectedEvents for callers
+// which hold notifyMutex.
+func (c *Conn) resetNotifySelectedEventsLocked() {
 	c.notifyUsed = false
 	c.notifySelectedEvents = nil
 	c.notifyFetchWriterOptions = nil
+}
+
+// notifyOverflow restores the pre-NOTIFY behaviour on a notification overflow
+// and counts it, in one step. The response encoder must be held: see
+// pollForTaggedOK.
+func (c *Conn) notifyOverflow() {
+	c.notifyMutex.Lock()
+	c.resetNotifySelectedEventsLocked()
+	c.notifyOverflows++
 	c.notifyMutex.Unlock()
+}
+
+// notifyOverflowCount returns the number of notification overflows declared
+// on this connection so far.
+func (c *Conn) notifyOverflowCount() uint64 {
+	c.notifyMutex.Lock()
+	defer c.notifyMutex.Unlock()
+	return c.notifyOverflows
 }
 
 // notifySelectedEventEnabled reports whether the given message event may be
@@ -1409,6 +1504,11 @@ type UpdateWriter struct {
 	// additionally gated on the command currently in progress (see
 	// ExpungeAllowed).
 	notify bool
+
+	// unfiltered is set for the writer of the sync point of NOTIFY, which
+	// returns the accumulated changes whatever the new watch asks for (see
+	// Conn.poll).
+	unfiltered bool
 }
 
 // ExpungeAllowed reports whether EXPUNGE/VANISHED updates may be written in
@@ -1453,7 +1553,15 @@ func (w *UpdateWriter) FetchAllowed() bool {
 // used it returns true. A filtered WriteMessageFlags returns nil without
 // writing a response, so a backend must not count it as a delivered change
 // when reporting a synchronization watermark.
+//
+// The Session.Poll call of a NOTIFY command is not subject to the filter that
+// command installs: it returns the changes accumulated before it (RFC 5465
+// §3.1), flag changes included. For its writer this returns true, and
+// WriteMessageFlags writes the response.
 func (w *UpdateWriter) FlagChangeAllowed() bool {
+	if w.unfiltered {
+		return true
+	}
 	return w.conn.notifySelectedEventEnabled(imap.NotifyEventFlagChange)
 }
 
@@ -1537,8 +1645,15 @@ func (w *UpdateWriter) WriteMetadata(mailbox string, entries []string) error {
 //
 // A backend calls this from NotifyPoll when it is unable or unwilling to keep
 // delivering the requested notifications. Per the RFC the server then behaves
-// as if NOTIFY NONE had been received: the backend must clear its own watch
-// state and return nil from NotifyPoll after writing the overflow response.
+// as if NOTIFY NONE had been received: the backend must drop its own watch
+// state before it calls this method, and return nil from NotifyPoll once the
+// response is written. A command's Session.Poll can run while the response is
+// being written (see below), and with the watch still in place it would answer
+// through it: keep updates back, or write responses which only the watch asked
+// for, such as the FETCH responses for MessageNew fetch attributes, after the
+// client was told that notifications are off. An Idle which takes over
+// delivery from NotifyPoll is the exception: it must only do so once this
+// method has returned, or its updates could precede the response.
 //
 // The connection-level watch is dropped here, which also ends the suppression
 // of message events for the selected mailbox: the connection returns to the
@@ -1549,16 +1664,27 @@ func (w *UpdateWriter) WriteMetadata(mailbox string, entries []string) error {
 // the client's sequence numbers permanently stale, with no way for the server
 // to recover on its own. The client has been told its notifications are off,
 // and it gets a consistent view instead of a frozen one.
+//
+// Those events are reported again before the response is written, so
+// Session.Poll can be called while this method is still writing. What it
+// reports reaches the client after the response.
+//
+// A command which had started its sync point when the overflow was declared
+// runs it once more if the response got ahead of its tagged OK. Session.Poll
+// can therefore be called twice at the sync point of one command.
 func (w *UpdateWriter) WriteNotificationOverflow() error {
-	if err := w.conn.writeStatusResp("", &imap.StatusResponse{
+	enc := newResponseEncoder(w.conn)
+	defer enc.end()
+	// Resume ordinary delivery before the client can see the response, as it
+	// may send its next command right away. The updates this releases can't
+	// overtake the response, since writing them requires the encoder. A command
+	// which is completing finds out once it has the encoder in turn.
+	w.conn.notifyOverflow()
+	return writeStatusResp(enc.Encoder, "", &imap.StatusResponse{
 		Type: imap.StatusResponseTypeOK,
 		Code: imap.ResponseCodeNotificationOverflow,
 		Text: "Notifications disabled",
-	}); err != nil {
-		return err
-	}
-	w.conn.resetNotifySelectedEvents()
-	return nil
+	})
 }
 
 // FetchWriter returns a writer for unsolicited FETCH responses. It is used

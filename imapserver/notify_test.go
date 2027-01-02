@@ -1156,13 +1156,30 @@ func TestNotifySelectedDelayedReleasedInIdle(t *testing.T) {
 
 	// Enter IDLE: the delayed expunge, and the append queued behind it, must
 	// be delivered.
+	//
+	// The expunge may come ahead of the continuation request. IDLE is the
+	// command in progress from the moment the server has read it, and the
+	// notification pump, if it only gets to the expunge then, need not wait
+	// for the "+" to be written: an untagged EXPUNGE is ruled out while no
+	// command is in progress and during FETCH, STORE and SEARCH (RFC 3501
+	// section 7.4.1), not here. So an EXPUNGE response is accepted before the
+	// continuation request, and nothing else is: the message whose EXISTS the
+	// test waits for is only appended afterwards. The continuation request
+	// itself is still required.
+	var sawExpunge, sawExists bool
 	watcher.write("T99 IDLE\r\n")
-	if line, err := watcher.readLine(5 * time.Second); err != nil || !strings.HasPrefix(line, "+") {
-		t.Fatalf("expected a continuation request for IDLE, got %q (%v)", line, err)
+	for contDeadline := time.Now().Add(5 * time.Second); ; {
+		line, err := watcher.readLine(time.Until(contDeadline))
+		if err == nil && strings.HasPrefix(line, "+") {
+			break
+		}
+		if err != nil || !strings.HasPrefix(line, "* ") || !strings.HasSuffix(line, " EXPUNGE\r\n") {
+			t.Fatalf("expected a continuation request for IDLE, got %q (%v)", line, err)
+		}
+		sawExpunge = true
 	}
 	other.appendMessage(t, "INBOX")
 
-	var sawExpunge, sawExists bool
 	deadline := time.Now().Add(5 * time.Second)
 	for (!sawExpunge || !sawExists) && time.Now().Before(deadline) {
 		line, err := watcher.readLine(500 * time.Millisecond)

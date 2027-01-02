@@ -129,6 +129,11 @@ func (r *notifyRegistry) broadcast(ev memNotifyEvent) {
 // mailbox may accumulate while the client's watch suppresses message events for
 // it. Past that, the in-memory server declares a notification overflow (RFC
 // 5465 section 5.8) rather than let a frozen view grow without bound.
+//
+// It also bounds what a watch with message events for the selected mailbox
+// leaves queued, such as the updates behind an expunge that SELECTED-DELAYED
+// holds back. Flag changes which that watch leaves out are not kept for the
+// client and don't count (see checkNotifyOverflow).
 const maxNotifyQueuedUpdates = 1024
 
 // memNotifySupportedEvents is the set of RFC 5465 events the in-memory
@@ -334,22 +339,62 @@ func (sess *UserSession) NotifyPoll(ctx context.Context, w *imapserver.UpdateWri
 // mailbox has accumulated more undeliverable updates than the server is willing
 // to hold (RFC 5465 section 5.8). It reports whether the watch was dropped.
 //
+// Every queued update which the client is still going to be sent counts. Flag
+// changes under a watch that leaves them out are not among these, and are
+// removed from the queue here.
+//
 // The library then returns the connection to pre-NOTIFY delivery, so this
 // session does the same: the watch and the event channel go, and notifyOff is
 // closed so that an IDLE in progress resumes pushing updates.
 func (sess *UserSession) checkNotifyOverflow(w *imapserver.UpdateWriter) (bool, error) {
 	sess.notifyMutex.Lock()
-	mailbox := sess.mailbox
+	watch, mailbox := sess.notifyWatch, sess.mailbox
 	sess.notifyMutex.Unlock()
-	if mailbox == nil || mailbox.tracker.QueuedUpdates() <= maxNotifyQueuedUpdates {
+	if mailbox == nil {
 		return false, nil
 	}
 
-	if err := w.WriteNotificationOverflow(); err != nil {
-		return false, err
+	var queued int
+	if watch != nil && watch.selectedEvents(imap.NotifyEventMessageNew) && !watch.selectedEvents(imap.NotifyEventFlagChange) {
+		// The watch reports the messages of the selected mailbox but not their
+		// flag changes. UpdateWriter.WriteMessageFlags writes nothing for those
+		// when they are delivered under this watch, so they are not a backlog:
+		// they are removed here and not counted. Waiting for their delivery is
+		// not enough. A STORE by another session queues an update for each
+		// message before it raises its event, so another event can get here
+		// first, and behind an expunge that is held back they stay until the
+		// client sends a command.
+		//
+		// Removing and counting must stay one call on the tracker. A discard
+		// followed by QueuedUpdates would also count a flag update which
+		// another session queued in between the two.
+		queued = mailbox.tracker.DiscardMessageFlags()
+	} else {
+		// NOTIFY NONE, SELECTED NONE and a watch without SELECTED hold the flag
+		// changes back like everything else. The client gets them when the
+		// suppression ends, unless it sends EXPUNGE or UID EXPUNGE meanwhile:
+		// their sync point delivers the queue and writes nothing for the flag
+		// changes (see imapserver.Session.Poll). A watch with FlagChange
+		// reports them. Either way they count.
+		queued = mailbox.tracker.QueuedUpdates()
 	}
-	sess.stopNotifyEvents()
+	if queued <= maxNotifyQueuedUpdates {
+		return false, nil
+	}
 
+	// The watch goes first. Writing the response puts the connection back
+	// under ordinary delivery before the client can read it, so a command may
+	// ask for updates while the response is still being written. It must not
+	// find a watch then: it would answer the MessageNew fetch-atts after the
+	// client was told that notifications are off, and under item names the
+	// library no longer knows.
+	sess.stopNotifyEvents()
+	if err := w.WriteNotificationOverflow(); err != nil {
+		return true, err
+	}
+
+	// An IDLE in progress takes over only now. Released any earlier, it could
+	// push the updates held back so far ahead of the response.
 	sess.notifyMutex.Lock()
 	if sess.notifyOff != nil {
 		close(sess.notifyOff)
@@ -421,7 +466,23 @@ func (sess *UserSession) handleSelectedNotifyEvent(ctx context.Context, ev memNo
 	// only reported when requested with the SELECTED/SELECTED-DELAYED
 	// specifier. Without it, updates stay queued until the next command.
 	if !watch.selectedEvents(ev.kind.notifyEvent()) {
-		return nil
+		// MessageNew and MessageExpunge are requested together or not at all
+		// (RFC 5465 section 5), so what a watch for the messages of the
+		// selected mailbox can leave out is the flag change. Nothing is written
+		// for its update (UpdateWriter.WriteMessageFlags), and the limit on the
+		// queue does not need it delivered: checkNotifyOverflow removes such
+		// updates before it counts.
+		//
+		// The queue is delivered all the same, as for a requested event. The
+		// flag events a watch left out still take slots in the session's event
+		// channel, and the events raised beyond its capacity are dropped,
+		// whatever their kind. The update of a dropped event, such as the
+		// EXISTS for a new message, stays queued with no event left to deliver
+		// it. Delivering the queue on every flag event which does arrive is
+		// what gets it to the client without waiting for its next command.
+		if ev.kind != evFlagChange || !watch.selectedEvents(imap.NotifyEventMessageNew) {
+			return nil
+		}
 	}
 
 	// SELECTED-DELAYED delays MessageExpunge until the client issues a command

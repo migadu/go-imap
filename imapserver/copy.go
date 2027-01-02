@@ -22,18 +22,23 @@ func (c *Conn) handleCopy(tag string, dec *imapwire.Decoder, numKind NumKind) er
 	if numKind == NumKindUID {
 		cmdName = "UID COPY"
 	}
-	if err := c.poll(cmdName); err != nil {
+	enc, err := c.pollForTaggedOK(cmdName)
+	if err != nil {
 		return err
 	}
-
-	return c.writeCopyOK(tag, data)
+	defer enc.end()
+	return writeCopyOK(enc, tag, data)
 }
 
 func (c *Conn) writeCopyOK(tag string, data *imap.CopyData) error {
-	// The mutation already completed. Invalid advisory data must not turn it
-	// into a failure or corrupt the response stream; omit COPYUID instead.
 	enc := newResponseEncoder(c)
 	defer enc.end()
+	return writeCopyOK(enc, tag, data)
+}
+
+func writeCopyOK(enc *responseEncoder, tag string, data *imap.CopyData) error {
+	// The mutation already completed. Invalid advisory data must not turn it
+	// into a failure or corrupt the response stream; omit COPYUID instead.
 	if err := enc.prepareTaggedResponse(tag, &imap.StatusResponse{Type: imap.StatusResponseTypeOK}, true, false); err != nil {
 		return err
 	}
