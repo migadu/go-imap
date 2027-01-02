@@ -408,16 +408,92 @@ func splitNewMessages(updates []trackerUpdate) (deliver, keep []trackerUpdate) {
 // events for the selected mailbox (RFC 5465 section 3.1: NOTIFY NONE, or a
 // watch without a SELECTED specifier): the updates cannot be delivered, and
 // dropping them would desynchronise the client's sequence numbers. A backend
-// should therefore check it from SessionNotify.NotifyPoll — the per-command
-// Poll is not called while the suppression is in effect — and, past a limit
-// of its choosing, declare a notification overflow with
-// UpdateWriter.WriteNotificationOverflow, which tells the client its
-// notifications are off (RFC 5465 section 5.8) and lets the server resume
+// should therefore check it from SessionNotify.NotifyPoll. Session.Poll is not
+// enough: of the commands sent while the suppression is in effect, only
+// EXPUNGE, UID EXPUNGE and NOTIFY call it, and the client need not send any of
+// them. Past a limit of its choosing, the backend declares a notification
+// overflow with UpdateWriter.WriteNotificationOverflow, which tells the client
+// its notifications are off (RFC 5465 section 5.8) and lets the server resume
 // ordinary delivery, draining the queue.
+//
+// A watch that reports message events for the selected mailbox but not
+// FlagChange is a different case. The flag updates queued under it are
+// delivered with the others, and UpdateWriter.WriteMessageFlags writes nothing
+// for them, so they are not a backlog and should not be counted.
+// DiscardMessageFlags removes them and returns the number of updates left. See
+// there for the two cases in which they would have been written after all.
 func (t *SessionTracker) QueuedUpdates() int {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
 	return len(t.queue)
+}
+
+// DiscardMessageFlags removes the flag updates from this session's queue: the
+// ones queued with MailboxTracker.QueueMessageFlags, including those a Poll
+// kept back for later because FETCH responses were not allowed. It returns the
+// number of updates left, which is what QueuedUpdates would return afterwards.
+// Removing and counting are one step, so a flag update queued meanwhile is
+// never counted.
+//
+// A backend may call it only while the client's NOTIFY watch reports message
+// events for the selected mailbox but not FlagChange (RFC 5465 section 3.1).
+// Under such a watch UpdateWriter.WriteMessageFlags writes nothing for these
+// updates when they are delivered, be it from Session.Poll, Session.Idle or
+// SessionNotify.NotifyPoll, so they are not a backlog. They should not count
+// towards a limit on QueuedUpdates, and they should not stay in memory until
+// the client sends a command, which is what it takes when they are queued
+// behind an expunge that is being held back.
+//
+// They are written in two cases only, and a backend which has discarded them
+// withholds them there as well. The Session.Poll call of a NOTIFY command is
+// exempt from the watch: it returns the changes accumulated so far, whatever
+// the new watch asks for (see Session.Poll), and with them the flag updates
+// which are still queued. And a notification overflow ends the watch, after
+// which the updates still queued are reported as before NOTIFY was used,
+// normally by the client's next command.
+//
+// The place to call it is SessionNotify.NotifyPoll, which does not run while a
+// NOTIFY command is in progress. It must not be called from SetNotify, which
+// runs before the Session.Poll call of the same command: the flag updates
+// queued at that point may have been held back for the client under the
+// previous watch, and that call is there to return them. Under any other
+// watch, after NOTIFY NONE and without NOTIFY, the client is still owed the
+// flag changes and they must stay queued.
+//
+// The updates left keep their order and their meaning. A flag update changes
+// no message count and shifts no sequence number, so the updates behind it are
+// delivered with the same numbers, and DecodeSeqNum, EncodeSeqNum and
+// EncodeNumMessages answer as before. The responses can differ in one way:
+// with QRESYNC enabled, expunges which a flag update kept apart in the queue
+// are reported in one VANISHED response, for the same UIDs. A Poll in progress
+// is not affected: the updates it is writing are no longer in the queue.
+func (t *SessionTracker) DiscardMessageFlags() int {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+
+	left := 0
+	for i := range t.queue {
+		if t.queue[i].fetch == nil {
+			left++
+		}
+	}
+	if left == len(t.queue) {
+		return left
+	}
+
+	// Copy what is left, so that the memory of the removed updates is freed
+	// even if the rest stays queued for a long time.
+	var queue []trackerUpdate
+	if left > 0 {
+		queue = make([]trackerUpdate, 0, left)
+		for _, update := range t.queue {
+			if update.fetch == nil {
+				queue = append(queue, update)
+			}
+		}
+	}
+	t.queue = queue
+	return left
 }
 
 // Idle continuously writes mailbox updates.
