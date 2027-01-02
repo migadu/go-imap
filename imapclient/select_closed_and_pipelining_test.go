@@ -24,7 +24,12 @@ type gatedStatusBoundarySession struct {
 
 func (s *gatedStatusBoundarySession) Status(ctx context.Context, mailbox string, options *imap.StatusOptions) (*imap.StatusData, error) {
 	close(s.inStatus)
-	<-s.releaseStatus
+	// The connection's context ends the wait if the test never releases STATUS.
+	select {
+	case <-s.releaseStatus:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	return s.closeSelectBoundarySession.Status(ctx, mailbox, options)
 }
 
@@ -118,14 +123,19 @@ func TestQResyncSelectPreservesPreClosedUpdates(t *testing.T) {
 		}
 
 		statusCmd := c.Status("Archive", &imap.StatusOptions{NumMessages: true})
-		<-sess.inStatus
+		if !waitStatusEntered(sess.inStatus) {
+			t.Fatal("STATUS did not reach the session")
+		}
 		selectCmd := c.Select("Archive", &imap.SelectOptions{
 			QResync: &imap.QResyncData{UIDValidity: 2, ModSeq: 1},
 		})
 
 		close(sess.trigger)
-		<-sess.written
+		written := sess.waitWritten()
 		close(sess.releaseStatus)
+		if !written {
+			t.Fatal("NotifyPoll did not write the INBOX flag update")
+		}
 
 		if _, err := statusCmd.Wait(); err != nil {
 			t.Fatalf("STATUS: %v", err)

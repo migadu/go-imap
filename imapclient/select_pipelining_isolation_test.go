@@ -58,6 +58,35 @@ func (s *closeSelectBoundarySession) NotifyPoll(ctx context.Context, w *imapserv
 	return nil
 }
 
+// closeSelectBoundaryTimeout bounds the wait for the flag update of a
+// closeSelectBoundarySession. It is only reached when the update is never
+// written.
+const closeSelectBoundaryTimeout = 10 * time.Second
+
+// waitWritten waits for NotifyPoll to write the flag update and reports
+// whether it did, so that a test fails when the update is never written
+// and does not block.
+func (s *closeSelectBoundarySession) waitWritten() bool {
+	select {
+	case <-s.written:
+		return true
+	case <-time.After(closeSelectBoundaryTimeout):
+		return false
+	}
+}
+
+// waitStatusEntered waits for a session which gates STATUS to signal that
+// the command has reached it, and reports whether it did. Like waitWritten,
+// it gives up after closeSelectBoundaryTimeout.
+func waitStatusEntered(inStatus <-chan struct{}) bool {
+	select {
+	case <-inStatus:
+		return true
+	case <-time.After(closeSelectBoundaryTimeout):
+		return false
+	}
+}
+
 func TestPR254_PipelinedCloseBeforeSelectLeaksAndDropsData(t *testing.T) {
 	t.Run("imapserver_CLOSE_then_SELECT_leaks_Modified_and_drops_Fetch_handler", func(t *testing.T) {
 		mem := imapmemserver.New()
@@ -152,7 +181,9 @@ func TestPR254_PipelinedCloseBeforeSelectLeaksAndDropsData(t *testing.T) {
 		selectCmd := c.Select("Archive", &imap.SelectOptions{CondStore: true})
 
 		close(sess.trigger)
-		<-sess.written
+		if !sess.waitWritten() {
+			t.Fatal("NotifyPoll did not write the INBOX flag update")
+		}
 
 		if _, err := statusCmd.Wait(); err != nil {
 			t.Fatalf("STATUS: %v", err)
@@ -490,7 +521,12 @@ type gatedStatusSelectSession struct {
 
 func (s *gatedStatusSelectSession) Status(ctx context.Context, mailbox string, options *imap.StatusOptions) (*imap.StatusData, error) {
 	close(s.inStatus)
-	<-s.releaseStatus
+	// The connection's context ends the wait if the test never releases STATUS.
+	select {
+	case <-s.releaseStatus:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	return s.closeSelectBoundarySession.Status(ctx, mailbox, options)
 }
 
@@ -585,15 +621,20 @@ func TestSameMailboxReSelectWithClosedDeliversPreClosedUpdates(t *testing.T) {
 		}
 
 		statusCmd := c.Status("Archive", &imap.StatusOptions{NumMessages: true})
-		<-sess.inStatus
+		if !waitStatusEntered(sess.inStatus) {
+			t.Fatal("STATUS did not reach the session")
+		}
 		reselectCmd := c.Select("INBOX", &imap.SelectOptions{
 			ReadOnly: true,
 			QResync:  &imap.QResyncData{UIDValidity: sel1.UIDValidity, ModSeq: sel1.HighestModSeq},
 		})
 
 		close(sess.trigger)
-		<-sess.written
+		written := sess.waitWritten()
 		close(sess.releaseStatus)
+		if !written {
+			t.Fatal("NotifyPoll did not write the INBOX flag update")
+		}
 
 		if _, err := statusCmd.Wait(); err != nil {
 			t.Fatalf("STATUS: %v", err)
