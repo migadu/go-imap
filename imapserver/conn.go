@@ -1139,7 +1139,21 @@ func (c *Conn) poll(cmd string) error {
 	// whatever else the queue holds: updates are sequence-numbered, so a later
 	// EXPUNGE cannot be reported without the earlier ones that shift the
 	// numbering.
-	if !expungeReportingCmd(cmd) && !c.notifySelectedMessageEventsEnabled() {
+	//
+	// Nor does it cover the changes which are pending when the filter is
+	// installed. RFC 5465 §3.1: "A successful NOTIFY SET command MUST cause the
+	// server to immediately return any accumulated changes to the currently
+	// selected mailbox (if any), such as flag changes and new or expunged
+	// messages. Thus, a successful NOTIFY SET command implies an implicit NOOP
+	// command." The sync point of NOTIFY, which handleNotify calls once the new
+	// filter is in place, therefore always runs, and its writer is exempt from
+	// the filter (see UpdateWriter.FlagChangeAllowed). The client would never be
+	// told of these changes otherwise, as every later command holds them back.
+	// NOTIFY NONE is treated alike. The RFC does not ask for that, but the
+	// responses are legal while any command is in progress, and the queue that
+	// NONE starts to hold back is empty to begin with.
+	accumulated := cmd == "NOTIFY"
+	if !accumulated && !expungeReportingCmd(cmd) && !c.notifySelectedMessageEventsEnabled() {
 		return nil
 	}
 
@@ -1154,7 +1168,7 @@ func (c *Conn) poll(cmd string) error {
 		allowExpunge = false
 	}
 
-	w := &UpdateWriter{conn: c, allowExpunge: allowExpunge}
+	w := &UpdateWriter{conn: c, allowExpunge: allowExpunge, unfiltered: accumulated}
 	return c.session.Poll(c.ctx, w, allowExpunge)
 }
 
@@ -1414,6 +1428,11 @@ type UpdateWriter struct {
 	// additionally gated on the command currently in progress (see
 	// ExpungeAllowed).
 	notify bool
+
+	// unfiltered is set for the writer of the sync point of NOTIFY, which
+	// returns the accumulated changes whatever the new watch asks for (see
+	// Conn.poll).
+	unfiltered bool
 }
 
 // ExpungeAllowed reports whether EXPUNGE/VANISHED updates may be written in
@@ -1458,7 +1477,15 @@ func (w *UpdateWriter) FetchAllowed() bool {
 // used it returns true. A filtered WriteMessageFlags returns nil without
 // writing a response, so a backend must not count it as a delivered change
 // when reporting a synchronization watermark.
+//
+// The Session.Poll call of a successful NOTIFY command is not subject to the
+// filter that command installs: it returns the changes accumulated before it
+// (RFC 5465 §3.1), flag changes included. For its writer this returns true, and
+// WriteMessageFlags writes the response.
 func (w *UpdateWriter) FlagChangeAllowed() bool {
+	if w.unfiltered {
+		return true
+	}
 	return w.conn.notifySelectedEventEnabled(imap.NotifyEventFlagChange)
 }
 

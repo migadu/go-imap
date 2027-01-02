@@ -89,6 +89,12 @@ type Session interface {
 	// see SessionNotify for the events the backend itself must filter, and
 	// SessionNotify.NotifyPoll for how the backend keeps the queue that builds
 	// up behind such a watch bounded.
+	//
+	// The NOTIFY command itself is the exception. A successful one calls Poll
+	// for the changes accumulated so far, whatever the new watch asks for (RFC
+	// 5465 section 3.1: NOTIFY SET implies an implicit NOOP). That call allows
+	// expunges, and its w.FlagChangeAllowed reports true, so everything pending
+	// is to be written. It runs once SetNotify has installed the watch.
 	Poll(ctx context.Context, w *UpdateWriter, allowExpunge bool) error
 
 	// Idle continuously delivers updates until stop is closed.

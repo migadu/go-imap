@@ -229,9 +229,11 @@ func (c *Conn) handleNotify(tag string, dec *imapwire.Decoder) error {
 	defer c.startNotifyPump(session)
 
 	// A successful NOTIFY SET implies an implicit NOOP (RFC 5465 section
-	// 3.1): flush pending updates for the selected mailbox before the tagged
-	// OK. NOTIFY NONE gets the same treatment (it is not one of the commands
-	// that forbid expunges).
+	// 3.1): return the accumulated changes of the selected mailbox before the
+	// tagged OK, whatever the new watch asks for (see poll). NOTIFY NONE gets
+	// the same treatment (it is not one of the commands that forbid expunges).
+	// The filter is installed first, so that nothing which arrives after this
+	// sync point escapes it.
 	if err := c.poll("NOTIFY"); err != nil {
 		return err
 	}
