@@ -80,8 +80,10 @@ type Session interface {
 	// point. Pending updates must stay queued when they cannot be delivered, so
 	// that the client's sequence-number view stays consistent.
 	//
-	// Poll is also called before UID FETCH, to announce new messages. FETCH
-	// responses must not be written then: see UpdateWriter.FetchAllowed.
+	// Poll also runs before UID FETCH and UID STORE when the command can
+	// return FETCH data. Announce new messages and pending expunges then,
+	// so the client can identify the last message for a UID wildcard.
+	// Keep flag updates queued while UpdateWriter.FetchAllowed is false.
 	//
 	// With the NOTIFY extension (RFC 5465) in use, the library does not call
 	// Poll at all when the client's watch disables message events for the

@@ -307,7 +307,7 @@ func (t *SessionTracker) poll(w *UpdateWriter, allowExpunge bool) error {
 	}
 	if !w.FetchAllowed() {
 		var kept []trackerUpdate
-		updates, kept = splitNewMessages(updates)
+		updates, kept = splitNewMessages(updates, w.flushExpunge)
 		t.queue = append(kept, t.queue...)
 	}
 	t.mutex.Unlock()
@@ -366,13 +366,12 @@ func (t *SessionTracker) poll(w *UpdateWriter, allowExpunge bool) error {
 	return flushVanished()
 }
 
-// splitNewMessages splits updates into the ones to deliver for the client to
-// know about all new messages, and the ones to keep for later. The first never
-// include FETCH responses.
-func splitNewMessages(updates []trackerUpdate) (deliver, keep []trackerUpdate) {
-	end := 0 // of the updates up to the last EXISTS
+// splitNewMessages delivers changes through the last EXISTS, or through the
+// last change to the count for UID wildcards. Keep FETCH responses for later.
+func splitNewMessages(updates []trackerUpdate, flushExpunge bool) (deliver, keep []trackerUpdate) {
+	end := 0
 	for i, update := range updates {
-		if update.numMessages != 0 {
+		if update.numMessages != 0 || (flushExpunge && update.expunge != 0) {
 			end = i + 1
 		}
 	}

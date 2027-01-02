@@ -14,6 +14,11 @@ type privateStoreSession struct {
 	storeErr error
 }
 
+// UID STORE polls for outstanding mailbox changes before writing FETCH data.
+func (s *privateStoreSession) Poll(context.Context, *UpdateWriter, bool) error {
+	return nil
+}
+
 func (s *privateStoreSession) Store(context.Context, *FetchWriter, imap.NumSet, *imap.StoreFlags, *imap.StoreOptions) error {
 	s.stores++
 	return s.storeErr
