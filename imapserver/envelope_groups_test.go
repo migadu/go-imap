@@ -35,8 +35,7 @@ func checkGroupEnvelope(t *testing.T, env *imap.Envelope) {
 			{Mailbox: "group2"}, {Mailbox: "g3", Host: "d3.org"}, end,
 		}},
 		{"Cc", env.Cc, []imap.Address{{Mailbox: "group"}, end, {Mailbox: "group2"}, end}},
-		// A non-ASCII group name is RFC 2047 encoded, like an addr-name on the wire.
-		{"Reply-To", env.ReplyTo, []imap.Address{{Mailbox: "=?utf-8?q?Caf=C3=A9_list?="}, end}},
+		{"Reply-To", env.ReplyTo, []imap.Address{{Mailbox: "Café list"}, end}},
 		{"Bcc", env.Bcc, []imap.Address{
 			{Name: "Plain", Mailbox: "plain", Host: "example.com"},
 			{Mailbox: "Team Name"}, {Mailbox: "a", Host: "example.com"}, end,

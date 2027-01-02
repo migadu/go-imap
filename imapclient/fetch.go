@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/emersion/go-message/mail"
 	"github.com/migadu/go-imap"
@@ -1508,6 +1509,15 @@ func readAddress(dec *imapwire.Decoder, options *Options) (*imap.Address, error)
 	}
 	// TODO: handle error
 	addr.Name, _ = options.decodeText(name)
+	// Only a group start carries a display phrase in addr-mailbox.
+	// Keep the original on bad input, especially if decoding would turn
+	// a start marker into an end marker (empty mailbox and host).
+	if addr.IsGroupStart() {
+		group, err := options.decodeText(addr.Mailbox)
+		if err == nil && group != "" && utf8.ValidString(group) && !strings.ContainsRune(group, 0) {
+			addr.Mailbox = group
+		}
+	}
 	return &addr, nil
 }
 
