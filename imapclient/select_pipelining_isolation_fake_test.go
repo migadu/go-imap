@@ -18,6 +18,11 @@ import (
 // built on that session wait for its flag update, and what they exercise
 // depends on the update reaching the client while INBOX is still selected.
 
+// The flag update must not be written before the test fires the trigger. The
+// tests built on the session fire it once they have sent the commands of
+// their scenario, and an update written earlier would reach the client before
+// those commands are pending.
+//
 // A flag update which is pending when the server stops NotifyPoll must be
 // written by the call the server starts next. The server stops and restarts
 // NotifyPoll around every change of the selected mailbox, so a pipelined
@@ -110,6 +115,11 @@ func TestCloseSelectBoundarySessionWritesAfterNotifyPollRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The server has waited for the stopped call to return, so a write made
+	// without the trigger is counted by now.
+	if n := sess.writes.Load(); n != 0 {
+		t.Fatalf("the flag update was written %d time(s) before the trigger fired", n)
+	}
 	close(sess.trigger)
 	if !sess.waitWritten() {
 		t.Fatal("the flag update was not written after NotifyPoll was stopped before the trigger and started again")
