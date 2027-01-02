@@ -176,10 +176,15 @@ func TestPR254_PipelinedCloseBeforeSelectLeaksAndDropsData(t *testing.T) {
 		go srv.Serve(ln)
 
 		var unilateralFetchCount atomic.Int32
+		unilateralFetchCalled := make(chan struct{}, 1)
 		c, err := imapclient.DialInsecure(ln.Addr().String(), &imapclient.Options{
 			UnilateralDataHandler: &imapclient.UnilateralDataHandler{
 				Fetch: func(*imapclient.FetchMessageData) {
 					unilateralFetchCount.Add(1)
+					select {
+					case unilateralFetchCalled <- struct{}{}:
+					default:
+					}
 				},
 			},
 		})
@@ -244,6 +249,21 @@ func TestPR254_PipelinedCloseBeforeSelectLeaksAndDropsData(t *testing.T) {
 		}
 		if len(data.Modified) != 0 {
 			t.Errorf("Select(Archive).Modified = %+v, want empty (leaked from INBOX across CLOSE)", data.Modified)
+		}
+
+		// The flag update reached the client with INBOX selected and no
+		// pending command it could belong to, so it is for the Fetch handler.
+		// The client calls the handler on a goroutine of its own, which can
+		// still be on its way when SELECT completes.
+		select {
+		case <-unilateralFetchCalled:
+			// A second call could still be on its way here. It would take a
+			// second write, which requireWrittenOnce can't miss.
+			if n := unilateralFetchCount.Load(); n != 1 {
+				t.Errorf("UnilateralDataHandler.Fetch calls = %d, want 1", n)
+			}
+		case <-time.After(closeSelectBoundaryTimeout):
+			t.Errorf("UnilateralDataHandler.Fetch was never called; the INBOX flag update written before CLOSE was dropped")
 		}
 		sess.requireWrittenOnce(t, c)
 	})
