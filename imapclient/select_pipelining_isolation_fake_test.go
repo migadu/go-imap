@@ -2,6 +2,7 @@ package imapclient_test
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -219,4 +220,92 @@ func TestCloseSelectBoundarySessionHoldsStatusUntilWritten(t *testing.T) {
 			t.Errorf("STATUS reached the backend %d time(s), want 1", n)
 		}
 	})
+}
+
+// The sessions which gate STATUS hold the command until the test releases
+// it. A test which fails first never does. The command must then end with the
+// context of its connection, which the server cancels when the test shuts it
+// down, and not leave the goroutine serving the connection blocked in STATUS.
+func TestGatedStatusSessionsEndStatusWithContext(t *testing.T) {
+	type statusSession interface {
+		Status(ctx context.Context, mailbox string, options *imap.StatusOptions) (*imap.StatusData, error)
+	}
+	for _, tc := range []struct {
+		name string
+		new  func(base *closeSelectBoundarySession, inStatus, releaseStatus chan struct{}) statusSession
+	}{
+		{
+			name: "gatedStatusBoundarySession",
+			new: func(base *closeSelectBoundarySession, inStatus, releaseStatus chan struct{}) statusSession {
+				return &gatedStatusBoundarySession{
+					closeSelectBoundarySession: base,
+					inStatus:                   inStatus,
+					releaseStatus:              releaseStatus,
+				}
+			},
+		},
+		{
+			name: "gatedStatusSelectSession",
+			new: func(base *closeSelectBoundarySession, inStatus, releaseStatus chan struct{}) statusSession {
+				return &gatedStatusSelectSession{
+					closeSelectBoundarySession: base,
+					inStatus:                   inStatus,
+					releaseStatus:              releaseStatus,
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				backend := &statusStubSession{}
+				base := &closeSelectBoundarySession{
+					Session: backend,
+					trigger: make(chan struct{}),
+					written: make(chan struct{}),
+				}
+				inStatus := make(chan struct{})
+				releaseStatus := make(chan struct{})
+				sess := tc.new(base, inStatus, releaseStatus)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				// The test never releases STATUS itself. The deferred close
+				// lets a call go which is still held when the test fails.
+				defer close(releaseStatus)
+
+				done := make(chan error, 1)
+				go func() {
+					_, err := sess.Status(ctx, "Archive", &imap.StatusOptions{NumMessages: true})
+					done <- err
+				}()
+
+				// Wait until the call has returned or can only be woken by
+				// the test.
+				synctest.Wait()
+				select {
+				case <-inStatus:
+				default:
+					t.Fatal("Status did not signal that the command reached the session")
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("Status returned before it was released (err = %v)", err)
+				default:
+				}
+
+				cancel()
+				synctest.Wait()
+				select {
+				case err := <-done:
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("Status returned %v once its context ended, want %v", err, context.Canceled)
+					}
+				default:
+					t.Fatal("Status did not return once its context ended")
+				}
+				if n := backend.calls.Load(); n != 0 {
+					t.Errorf("STATUS reached the backend %d time(s), want 0", n)
+				}
+			})
+		})
+	}
 }
