@@ -65,3 +65,42 @@ func TestQuotedEscapes(t *testing.T) {
 		}
 	}
 }
+
+// A server that escapes more than RFC 9051 §9 allows must not change what the
+// client reads: the backslash goes, the character after it stays.
+func TestDecoderQuotedOverEscaped(t *testing.T) {
+	tests := []struct {
+		name string
+		wire string
+		want string
+	}{
+		{
+			name: "valid escapes preserved",
+			wire: `"a\"b\\c"`,
+			want: `a"b\c`,
+		},
+		{
+			name: "over-escaped apostrophe drops backslash",
+			wire: `"Foo\'s"`,
+			want: `Foo's`,
+		},
+		{
+			name: "over-escaped mUTF-7 delimiters drop backslash",
+			wire: `"Entw\&APw\-rfe"`,
+			want: `Entw&APw-rfe`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := NewDecoder(bufio.NewReader(strings.NewReader(tc.wire+"\r\n")), ConnSideClient)
+			var got string
+			if !dec.ExpectString(&got) {
+				t.Fatalf("ExpectString(%s) failed: %v", tc.wire, dec.Err())
+			}
+			if got != tc.want {
+				t.Errorf("ExpectString(%s) = %q, want %q", tc.wire, got, tc.want)
+			}
+		})
+	}
+}
