@@ -424,6 +424,9 @@ func (sess *UserSession) handleSelectedNotifyEvent(ctx context.Context, ev memNo
 		return nil
 	}
 
+	mailbox.responseMutex.Lock()
+	defer mailbox.responseMutex.Unlock()
+
 	// SELECTED-DELAYED delays MessageExpunge until the client issues a command
 	// that allows reporting expunged messages (RFC 5465 section 6.1.2) — NOOP
 	// or IDLE, which DelayedExpungeAllowed reports. Withholding them past that
