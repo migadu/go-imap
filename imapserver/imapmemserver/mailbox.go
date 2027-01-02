@@ -412,6 +412,11 @@ type MailboxView struct {
 	*Mailbox
 	tracker   *imapserver.SessionTracker
 	searchRes imap.UIDSet
+
+	// A NOTIFY batch already dequeued by the pump must finish before
+	// FETCH or STORE can report newer flags, and vice versa. Take this
+	// before the mailbox lock, from selection of the data through delivery.
+	responseMutex sync.Mutex
 }
 
 // Close releases the resources allocated for the mailbox view.
@@ -456,6 +461,9 @@ func (mbox *MailboxView) selectData(options *imap.SelectOptions) (*imap.SelectDa
 }
 
 func (mbox *MailboxView) Fetch(ctx context.Context, w *imapserver.FetchWriter, numSet imap.NumSet, options *imap.FetchOptions) error {
+	mbox.responseMutex.Lock()
+	defer mbox.responseMutex.Unlock()
+
 	markSeen := false
 	for _, bs := range options.BodySection {
 		if !bs.Peek {
@@ -502,10 +510,7 @@ func (mbox *MailboxView) Fetch(ctx context.Context, w *imapserver.FetchWriter, n
 			mbox.highestModSeq++
 			msg.modSeq = mbox.highestModSeq
 			flagsChanged = true
-			// This session gets the update as well, although the response below
-			// already has it: an older change to the same message may still be
-			// queued, and the last one the client sees must be the latest.
-			mbox.Mailbox.tracker.QueueMessageFlags(seqNum, msg.uid, msg.flagList(), msg.modSeq, nil)
+			mbox.Mailbox.tracker.QueueMessageFlags(seqNum, msg.uid, msg.flagList(), msg.modSeq, mbox.tracker)
 
 			// The change is a result of this command, so report it in the
 			// response, which NOTIFY does not filter (RFC 9051 §6.4.5, RFC 7162
@@ -850,6 +855,9 @@ func writeStoreFetchResponse(w *imapserver.FetchWriter, mod modifiedMessageData,
 }
 
 func (mbox *MailboxView) Store(ctx context.Context, w *imapserver.FetchWriter, numSet imap.NumSet, flags *imap.StoreFlags, options *imap.StoreOptions) error {
+	mbox.responseMutex.Lock()
+	defer mbox.responseMutex.Unlock()
+
 	// RFC 7162 §3.1.3: an absent UNCHANGEDSINCE modifier means an
 	// unconditional store, while an explicit "UNCHANGEDSINCE 0" is the
 	// always-fail probe, which must fail for every message that carries a

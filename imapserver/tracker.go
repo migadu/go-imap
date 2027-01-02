@@ -89,10 +89,9 @@ func (t *MailboxTracker) queueUpdate(update *trackerUpdate, source *SessionTrack
 	}
 
 	// Hand every session the post-update count together with the update, so
-	// each writes both under its own mutex in one step. The source session is
-	// spared the update but not the count: today only flag updates carry a
-	// source and they never move the count, but the count must stay right by
-	// construction rather than by that coincidence.
+	// each writes both under its own mutex in one step. Include the source
+	// session so it can refresh an existing notification and keep its count
+	// up to date even when no new notification is needed.
 	for st := range t.sessions {
 		st.queueUpdate(update, t.numMessages, source != nil && st == source)
 	}
@@ -155,7 +154,13 @@ func (t *MailboxTracker) QueueMailboxFlags(flags []imap.Flag) error {
 // in the unsolicited FETCH response so the client can advance its per-message modseq
 // instead of falling back to a full re-sync. Pass 0 when no modseq is available.
 //
-// If source is not nil, the update won't be dispatched to it.
+// Supply the message UID so that a new snapshot supersedes older queued
+// flags for that message. A zero UID cannot safely identify a message across
+// expunges and such updates are delivered independently.
+//
+// The source session gets no new notification. If it already has a pending
+// change from another session, it receives the current flags for that change,
+// even for a silent STORE (RFC 9051 section 6.4.6).
 func (t *MailboxTracker) QueueMessageFlags(seqNum uint32, uid imap.UID, flags []imap.Flag, modSeq uint64, source *SessionTracker) error {
 	return t.queueUpdate(&trackerUpdate{fetch: &trackerUpdateFetch{
 		seqNum: seqNum,
@@ -179,6 +184,13 @@ type trackerUpdateFetch struct {
 	uid    imap.UID
 	flags  []imap.Flag
 	modSeq uint64
+}
+
+// A peer change determines where to deliver the notification. Changes made
+// by the receiving session update its contents without adding notifications.
+type pendingFlagUpdate struct {
+	queued  *trackerUpdateFetch
+	current *trackerUpdateFetch
 }
 
 // SessionTracker tracks the state of a mailbox for an IMAP client.
@@ -205,6 +217,9 @@ type SessionTracker struct {
 	numMessages uint32
 	queue       []trackerUpdate
 	updates     chan<- struct{}
+
+	// Last pending peer notification per non-zero UID, guarded by mutex.
+	pendingFlags map[imap.UID]pendingFlagUpdate
 }
 
 // Close unregisters the session.
@@ -228,15 +243,23 @@ func (t *SessionTracker) Close() {
 }
 
 // queueUpdate appends update and records numMessages, the server's count once
-// the update is applied, in one critical section. skip spares the queue append
-// (the update's source session already knows about it) but never the count.
+// the update is applied, in one critical section. The source skips the append
+// but still refreshes pending flags and records the count.
 func (t *SessionTracker) queueUpdate(update *trackerUpdate, numMessages uint32, skip bool) {
 	t.mutex.Lock()
 	t.numMessages = numMessages
+	f := update.fetch
 	if skip {
+		if f != nil {
+			if pending, ok := t.pendingFlags[f.uid]; ok {
+				pending.current = f
+				t.pendingFlags[f.uid] = pending
+			}
+		}
 		t.mutex.Unlock()
 		return
 	}
+	t.trackFlags(f)
 	t.queue = append(t.queue, *update)
 	updates := t.updates
 	t.mutex.Unlock()
@@ -249,6 +272,45 @@ func (t *SessionTracker) queueUpdate(update *trackerUpdate, numMessages uint32, 
 			// skip the update
 		}
 	}
+}
+
+// trackFlags indexes a newly queued or renumbered FETCH. The mutex is held.
+func (t *SessionTracker) trackFlags(f *trackerUpdateFetch) {
+	if f == nil || f.uid == 0 {
+		return
+	}
+	if t.pendingFlags == nil {
+		t.pendingFlags = make(map[imap.UID]pendingFlagUpdate)
+	}
+	t.pendingFlags[f.uid] = pendingFlagUpdate{queued: f, current: f}
+}
+
+// takeFlagUpdates keeps only the last queued notification per UID, even
+// when a newer one is waiting behind a deferred EXPUNGE. The mutex is held.
+func (t *SessionTracker) takeFlagUpdates(updates []trackerUpdate) []trackerUpdate {
+	if len(t.pendingFlags) == 0 {
+		return updates
+	}
+	out := updates[:0]
+	for _, u := range updates {
+		if f := u.fetch; f != nil && f.uid != 0 {
+			pending := t.pendingFlags[f.uid]
+			if pending.queued != f {
+				continue
+			}
+			delete(t.pendingFlags, f.uid)
+			if pending.current != f {
+				// A local change superseded the flags and MODSEQ. Keep the
+				// sequence number at this point in the queue. Other sessions
+				// may still be writing either snapshot, so copy it first.
+				current := *pending.current
+				current.seqNum = f.seqNum
+				u.fetch = &current
+			}
+		}
+		out = append(out, u)
+	}
+	return out
 }
 
 // Poll dequeues pending mailbox updates for this session.
@@ -305,10 +367,18 @@ func (t *SessionTracker) poll(w *UpdateWriter, allowExpunge bool) error {
 			t.queue = nil
 		}
 	}
+	updates = t.takeFlagUpdates(updates)
 	if !w.FetchAllowed() {
 		var kept []trackerUpdate
 		updates, kept = splitNewMessages(updates)
 		t.queue = append(kept, t.queue...)
+		// splitNewMessages can copy, renumber or drop a held FETCH.
+		for _, u := range kept {
+			t.trackFlags(u.fetch)
+		}
+	}
+	if len(t.pendingFlags) == 0 {
+		t.pendingFlags = nil
 	}
 	t.mutex.Unlock()
 
