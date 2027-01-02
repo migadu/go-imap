@@ -871,6 +871,14 @@ func (dec *Decoder) quoted(ptr *string, allowStrayQuotes bool) bool {
 			break
 		}
 
+		// RFC 3501 / RFC 9051 only allow '\\' and '\"' inside quoted strings.
+		// The server side strictly rejects other escapes (see beb6830), but the
+		// client intentionally drops the leading backslash for unrecognized escapes.
+		//
+		// Some servers over-escape characters (e.g. "Foo\'s" or mUTF-7 "Entw\&APw\-rfe").
+		// Dropping '\' matches Thunderbird, Dovecot, Cyrus, Roundcube, MailKit, and
+		// upstream go-imap v2: it preserves LIST/STATUS mailbox matching and prevents
+		// mUTF-7 decode failures on IMAP4rev1 connections.
 		if ch == '\\' {
 			ch, ok = dec.readByte()
 			if !ok {
