@@ -32,14 +32,20 @@ func (s *closeSelectBoundarySession) SetNotify(context.Context, *imap.NotifyOpti
 	return nil
 }
 
-func (s *closeSelectBoundarySession) NotifyPoll(ctx context.Context, w *imapserver.UpdateWriter, stop <-chan struct{}) error {
-	if !s.fired.CompareAndSwap(false, true) {
-		select {
-		case <-ctx.Done():
-		case <-stop:
-		}
-		return nil
+// Status holds the command until NotifyPoll has written the flag update. The
+// server stops NotifyPoll when it reaches a pipelined CLOSE or SELECT, so a
+// STATUS answered earlier would let it get there before the update is
+// written, and the update would not reach the client while INBOX is selected.
+func (s *closeSelectBoundarySession) Status(ctx context.Context, mailbox string, options *imap.StatusOptions) (*imap.StatusData, error) {
+	select {
+	case <-s.written:
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
+	return s.Session.Status(ctx, mailbox, options)
+}
+
+func (s *closeSelectBoundarySession) NotifyPoll(ctx context.Context, w *imapserver.UpdateWriter, stop <-chan struct{}) error {
 	select {
 	case <-ctx.Done():
 		return nil
@@ -47,10 +53,15 @@ func (s *closeSelectBoundarySession) NotifyPoll(ctx context.Context, w *imapserv
 		return nil
 	case <-s.trigger:
 	}
-	if err := w.WriteMessageFlags(1, 1, []imap.Flag{imap.FlagSeen}, 10); err != nil {
-		return err
+	// The server stops NotifyPoll and starts it again around every change of
+	// the selected mailbox. The one write is claimed only when it is made, so
+	// a call stopped before the trigger leaves it to the next one.
+	if s.fired.CompareAndSwap(false, true) {
+		if err := w.WriteMessageFlags(1, 1, []imap.Flag{imap.FlagSeen}, 10); err != nil {
+			return err
+		}
+		close(s.written)
 	}
-	close(s.written)
 	select {
 	case <-ctx.Done():
 	case <-stop:
