@@ -345,11 +345,19 @@ func (sess *UserSession) checkNotifyOverflow(w *imapserver.UpdateWriter) (bool, 
 		return false, nil
 	}
 
-	if err := w.WriteNotificationOverflow(); err != nil {
-		return false, err
-	}
+	// The watch goes first. Writing the response puts the connection back
+	// under ordinary delivery before the client can read it, so a command may
+	// ask for updates while the response is still being written. It must not
+	// find a watch then: it would answer the MessageNew fetch-atts after the
+	// client was told that notifications are off, and under item names the
+	// library no longer knows.
 	sess.stopNotifyEvents()
+	if err := w.WriteNotificationOverflow(); err != nil {
+		return true, err
+	}
 
+	// An IDLE in progress takes over only now. Released any earlier, it could
+	// push the updates held back so far ahead of the response.
 	sess.notifyMutex.Lock()
 	if sess.notifyOff != nil {
 		close(sess.notifyOff)
