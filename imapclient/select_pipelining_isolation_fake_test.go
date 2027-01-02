@@ -22,6 +22,10 @@ import (
 // written by the call the server starts next. The server stops and restarts
 // NotifyPoll around every change of the selected mailbox, so a pipelined
 // CLOSE or SELECT can end a call before the test fires the trigger.
+//
+// The update must also be written only once. The calls started after the
+// write find the trigger fired too, and a second FETCH from one of them would
+// reach the client after CLOSE, or with another mailbox selected.
 func TestCloseSelectBoundarySessionWritesAfterNotifyPollRestart(t *testing.T) {
 	mem := imapmemserver.New()
 	user := imapmemserver.NewUser(testUsername, testPassword)
@@ -34,6 +38,7 @@ func TestCloseSelectBoundarySessionWritesAfterNotifyPollRestart(t *testing.T) {
 		Session: mem.NewSession(),
 		trigger: make(chan struct{}),
 		written: make(chan struct{}),
+		settled: make(chan struct{}),
 	}
 	srv := imapserver.New(&imapserver.Options{
 		NewSession: func(*imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
@@ -116,6 +121,33 @@ func TestCloseSelectBoundarySessionWritesAfterNotifyPollRestart(t *testing.T) {
 		}
 	case <-time.After(closeSelectBoundaryTimeout):
 		t.Error("the flag update did not reach the client")
+	}
+
+	// Another SELECT stops the call which wrote the update and starts one
+	// more. Only the new call can still signal settled, and it does so once
+	// it has found the trigger fired and had its chance to write.
+	if _, err := c.Select("INBOX", nil).Wait(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-sess.settled:
+	case <-c.Closed():
+		t.Fatalf("the connection was closed after NotifyPoll was started again; the flag update was written %d time(s), want 1", sess.writes.Load())
+	case <-time.After(closeSelectBoundaryTimeout):
+		t.Fatalf("NotifyPoll, started again after the write, did not get past the trigger; the flag update was written %d time(s), want 1", sess.writes.Load())
+	}
+	if err := c.Noop().Wait(); err != nil {
+		t.Fatalf("NOOP after NotifyPoll was started again: %v", err)
+	}
+	if n := sess.writes.Load(); n != 1 {
+		t.Errorf("the flag update was written %d time(s), want 1", n)
+	}
+	// The Fetch handler runs on its own goroutine, so a second FETCH could be
+	// missed here. The write count above can't miss it.
+	select {
+	case uid := <-fetchCh:
+		t.Errorf("a second FETCH reached UnilateralDataHandler.Fetch (UID %d)", uid)
+	default:
 	}
 }
 

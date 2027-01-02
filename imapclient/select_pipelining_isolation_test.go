@@ -22,6 +22,11 @@ type closeSelectBoundarySession struct {
 	fired     atomic.Bool
 	trigger   chan struct{}
 	written   chan struct{}
+	// writes counts the flag updates written. settled, if set, takes a value
+	// from each NotifyPoll call which got past the trigger, once the call has
+	// written the update or left it alone.
+	writes  atomic.Int32
+	settled chan struct{}
 }
 
 func (s *closeSelectBoundarySession) HighestModSeq() uint64 {
@@ -60,7 +65,17 @@ func (s *closeSelectBoundarySession) NotifyPoll(ctx context.Context, w *imapserv
 		if err := w.WriteMessageFlags(1, 1, []imap.Flag{imap.FlagSeen}, 10); err != nil {
 			return err
 		}
+		s.writes.Add(1)
 		close(s.written)
+	}
+	if s.settled != nil {
+		select {
+		case s.settled <- struct{}{}:
+		case <-ctx.Done():
+			return nil
+		case <-stop:
+			return nil
+		}
 	}
 	select {
 	case <-ctx.Done():
