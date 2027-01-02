@@ -195,9 +195,11 @@ func (c *Conn) handleNotify(tag string, dec *imapwire.Decoder) error {
 			c.rollbackCondStore()
 		}
 		// RFC 5465 section 3.1: the effect of a successful NOTIFY command
-		// lasts until the next NOTIFY command. A failed one leaves the
-		// previous watch in effect, so restart its pump unless the session
-		// terminated with BYE.
+		// lasts until the next NOTIFY command. One which SetNotify rejects
+		// leaves the previous watch in effect (see SessionNotify.SetNotify),
+		// so restart its pump unless the session terminated with BYE. A
+		// command which fails later, at its sync point, is a different case:
+		// see below.
 		if hadPump && !isByeError(err) {
 			c.startNotifyPump(session)
 		}
@@ -216,16 +218,22 @@ func (c *Conn) handleNotify(tag string, dec *imapwire.Decoder) error {
 
 	// The pump runs for NOTIFY NONE as well. Nothing is delivered then, but the
 	// updates of the selected mailbox keep queuing behind the suppression, and
-	// the per-command sync point that would let the backend see the queue is
-	// skipped (see poll) — so NotifyPoll is the backend's only opportunity to
-	// bound it and declare a notification overflow (SessionTracker.QueuedUpdates).
+	// the sync point that would let the backend see the queue is skipped for
+	// every command but EXPUNGE, UID EXPUNGE and NOTIFY (see poll). NotifyPoll
+	// is therefore where the backend bounds the queue and declares a
+	// notification overflow (SessionTracker.QueuedUpdates).
 	//
-	// It starts once this command has been answered: the deferred release of
-	// the response encoder below runs first. An overflow ends the watch it is
-	// declared for (RFC 5465 section 5.8), so its response must not reach the
-	// client ahead of the tagged OK that installs the watch, which would then
-	// appear to be in force. A failure past this point leaves a pump running
-	// as well, since the backend has accepted the watch.
+	// It starts once this command has been answered with OK: the deferred
+	// release of the response encoder below runs first. An overflow ends the
+	// watch it is declared for (RFC 5465 section 5.8), so its response must not
+	// reach the client ahead of the tagged OK that installs the watch, which
+	// would then appear to be in force.
+	//
+	// A failure past this point leaves a pump running as well. The backend has
+	// accepted the watch and is not asked to take it back, so the new watch
+	// and its filter stay in effect although the command is answered with NO,
+	// or with what the error asks for. On that path the pump starts when this
+	// function returns, which is before the caller writes that response.
 	defer c.startNotifyPump(session)
 
 	// A successful NOTIFY SET implies an implicit NOOP (RFC 5465 section

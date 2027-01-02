@@ -1554,9 +1554,9 @@ func (w *UpdateWriter) FetchAllowed() bool {
 // writing a response, so a backend must not count it as a delivered change
 // when reporting a synchronization watermark.
 //
-// The Session.Poll call of a successful NOTIFY command is not subject to the
-// filter that command installs: it returns the changes accumulated before it
-// (RFC 5465 §3.1), flag changes included. For its writer this returns true, and
+// The Session.Poll call of a NOTIFY command is not subject to the filter that
+// command installs: it returns the changes accumulated before it (RFC 5465
+// §3.1), flag changes included. For its writer this returns true, and
 // WriteMessageFlags writes the response.
 func (w *UpdateWriter) FlagChangeAllowed() bool {
 	if w.unfiltered {
@@ -1645,8 +1645,15 @@ func (w *UpdateWriter) WriteMetadata(mailbox string, entries []string) error {
 //
 // A backend calls this from NotifyPoll when it is unable or unwilling to keep
 // delivering the requested notifications. Per the RFC the server then behaves
-// as if NOTIFY NONE had been received: the backend must clear its own watch
-// state and return nil from NotifyPoll after writing the overflow response.
+// as if NOTIFY NONE had been received: the backend must drop its own watch
+// state before it calls this method, and return nil from NotifyPoll once the
+// response is written. A command's Session.Poll can run while the response is
+// being written (see below), and with the watch still in place it would answer
+// through it: keep updates back, or write responses which only the watch asked
+// for, such as the FETCH responses for MessageNew fetch attributes, after the
+// client was told that notifications are off. An Idle which takes over
+// delivery from NotifyPoll is the exception: it must only do so once this
+// method has returned, or its updates could precede the response.
 //
 // The connection-level watch is dropped here, which also ends the suppression
 // of message events for the selected mailbox: the connection returns to the
@@ -1662,9 +1669,9 @@ func (w *UpdateWriter) WriteMetadata(mailbox string, entries []string) error {
 // Session.Poll can be called while this method is still writing. What it
 // reports reaches the client after the response.
 //
-// A command which had passed its sync point when the overflow was declared
-// runs it again if the response got ahead of its tagged OK. Session.Poll can
-// therefore be called more than once for one command.
+// A command which had started its sync point when the overflow was declared
+// runs it once more if the response got ahead of its tagged OK. Session.Poll
+// can therefore be called twice at the sync point of one command.
 func (w *UpdateWriter) WriteNotificationOverflow() error {
 	enc := newResponseEncoder(w.conn)
 	defer enc.end()
