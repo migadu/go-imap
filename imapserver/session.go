@@ -319,6 +319,13 @@ type SessionNotify interface {
 	// most backends simply leave delayed expunges queued for the regular
 	// per-command Poll).
 	//
+	// The library calls NotifyPoll once the tagged OK of the NOTIFY command has
+	// been written, so that a notification overflow declared for the new watch
+	// follows the response which installs it. Events raised after SetNotify
+	// returned belong to the watch: the backend must keep them until NotifyPoll
+	// runs, as it must while the pump is stopped around a change of the
+	// selected mailbox.
+	//
 	// NotifyPoll is started after every successful NOTIFY command, NOTIFY NONE
 	// included. While message events for the selected mailbox are suppressed
 	// — by NOTIFY NONE or by a watch without a SELECTED specifier — its
