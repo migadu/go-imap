@@ -84,9 +84,12 @@ func (s *closeSelectBoundarySession) NotifyPoll(ctx context.Context, w *imapserv
 	return nil
 }
 
-// closeSelectBoundaryTimeout bounds the wait for the flag update of a
-// closeSelectBoundarySession. It is only reached when the update is never
-// written.
+// closeSelectBoundaryTimeout bounds every wait of a test on a
+// closeSelectBoundarySession: for the flag update to be written, for STATUS
+// to reach a session which gates it, and for a NotifyPoll call which the
+// server started again to get past the trigger. Some tests also bound their
+// wait for the update to reach the client's Fetch handler with it. It is only
+// reached when what a test waits for never happens.
 const closeSelectBoundaryTimeout = 10 * time.Second
 
 // waitWritten waits for NotifyPoll to write the flag update and reports
