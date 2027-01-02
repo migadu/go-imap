@@ -207,7 +207,7 @@ func (c *Conn) handleFetch(dec *imapwire.Decoder, numKind NumKind) error {
 	if numKind == NumKindUID {
 		options.UID = true
 
-		if err := c.announceMessages(); err != nil {
+		if err := c.announceMessages(numSet); err != nil {
 			return err
 		}
 	}

@@ -115,6 +115,14 @@ func (c *Conn) handleStore(dec *imapwire.Decoder, numKind NumKind) error {
 		}
 	}
 
+	// UID STORE can return FETCH data for a message whose EXISTS is
+	// still pending. Even .SILENT can return MODSEQ on a conditional STORE.
+	if numKind == NumKindUID && (!silent || options.Conditional()) {
+		if err := c.announceMessages(numSet); err != nil {
+			return err
+		}
+	}
+
 	w := &FetchWriter{conn: c}
 	return c.session.Store(c.ctx, w, numSet, &imap.StoreFlags{
 		Op:     op,

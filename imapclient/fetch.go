@@ -239,6 +239,7 @@ type FetchCommand struct {
 	numSet     imap.NumSet
 	recvSeqSet imap.SeqSet
 	recvUIDSet imap.UIDSet
+	star       uint32 // resolved * in the command's number space, or zero until seen
 
 	conditionalStore bool // STORE with UNCHANGEDSINCE, including explicit zero
 
@@ -253,33 +254,48 @@ type FetchCommand struct {
 	opts *Options
 }
 
-func (cmd *FetchCommand) recvSeqNum(seqNum uint32) bool {
-	set, ok := cmd.numSet.(imap.SeqSet)
-	if !ok || !set.Contains(seqNum) {
+// wantsMessage is shared by the streaming decision and final routing.
+// Contains knows the numeric part of n:* but cannot resolve * itself. The
+// last sequence number identifies both the last message and the highest UID,
+// including when n exceeds that UID (RFC 9051 §9). Once delivered, * cannot
+// move to another message if an EXISTS arrives before tagged completion.
+func (cmd *FetchCommand) wantsMessage(seqNum uint32, uid imap.UID, last bool) bool {
+	var matches bool
+	switch set := cmd.numSet.(type) {
+	case imap.SeqSet:
+		if seqNum == 0 || cmd.recvSeqSet.Contains(seqNum) || (cmd.star != 0 && seqNum > cmd.star) {
+			return false
+		}
+		matches = set.Contains(seqNum)
+	case imap.UIDSet:
+		if uid == 0 || cmd.recvUIDSet.Contains(uid) || (cmd.star != 0 && uint32(uid) > cmd.star) {
+			return false
+		}
+		// SEARCHRES is an opaque server-side set, not an empty numeric set.
+		if imap.IsSearchRes(set) {
+			return true
+		}
+		matches = set.Contains(uid)
+	default:
 		return false
 	}
-
-	if cmd.recvSeqSet.Contains(seqNum) {
-		return false
-	}
-
-	cmd.recvSeqSet.AddNum(seqNum)
-	return true
+	return matches || (last && cmd.star == 0 && cmd.numSet.Dynamic())
 }
 
-func (cmd *FetchCommand) recvUID(uid imap.UID) bool {
-	set, ok := cmd.numSet.(imap.UIDSet)
-	// SEARCHRES is an opaque server-side set, not an empty numeric set.
-	// Keep the normal pending-command order and per-command UID deduplication.
-	if !ok || (!imap.IsSearchRes(set) && !set.Contains(uid)) {
+func (cmd *FetchCommand) recvMessage(seqNum uint32, uid imap.UID, last bool) bool {
+	if !cmd.wantsMessage(seqNum, uid, last) {
 		return false
 	}
-
-	if cmd.recvUIDSet.Contains(uid) {
-		return false
+	num := seqNum
+	if _, ok := cmd.numSet.(imap.UIDSet); ok {
+		cmd.recvUIDSet.AddNum(uid)
+		num = uint32(uid)
+	} else {
+		cmd.recvSeqSet.AddNum(seqNum)
 	}
-
-	cmd.recvUIDSet.AddNum(uid)
+	if last && cmd.star == 0 && !imap.IsSearchRes(cmd.numSet) && cmd.numSet.Dynamic() {
+		cmd.star = num
+	}
 	return true
 }
 
@@ -824,6 +840,10 @@ func (c *Client) handleFetch(seqNum uint32) (err error) {
 	// sending a sequence-number command while a UID command is in progress;
 	// if a caller does anyway, the response stays with the earlier UID
 	// command. The scan below visits commands in the order they were sent.
+	// Use the mailbox at response time, after any preceding EXISTS,
+	// EXPUNGE or VANISHED. Both routing decisions use the same view.
+	mbox := c.Mailbox()
+	last := mbox != nil && seqNum != 0 && seqNum == mbox.NumMessages
 	var uidPending, seqClaimed bool
 	c.findPendingCmdFunc(func(cmd command) bool {
 		if isSelectionBarrier(cmd) {
@@ -833,11 +853,11 @@ func (c *Client) handleFetch(seqNum uint32) (err error) {
 		if !ok {
 			return false
 		}
-		switch set := fetch.numSet.(type) {
+		switch fetch.numSet.(type) {
 		case imap.UIDSet:
 			uidPending = true
 		case imap.SeqSet:
-			if !uidPending && seqNum != 0 && set.Contains(seqNum) && !fetch.recvSeqSet.Contains(seqNum) {
+			if !uidPending && fetch.wantsMessage(seqNum, 0, last) {
 				seqClaimed = true
 			}
 		}
@@ -947,12 +967,7 @@ func (c *Client) handleFetch(seqNum uint32) (err error) {
 			// implicitly sets \Seen reports it the same way). It is therefore
 			// attributed to the command; see UnilateralDataHandler.Fetch.
 
-			// Skip if we haven't requested or already handled this message
-			if _, ok := cmd.numSet.(imap.UIDSet); ok {
-				return uid != 0 && cmd.recvUID(uid)
-			} else {
-				return seqNum != 0 && cmd.recvSeqNum(seqNum)
-			}
+			return cmd.recvMessage(seqNum, uid, last)
 		})
 		if cmd, ok := pending.(*FetchCommand); ok {
 			select {

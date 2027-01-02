@@ -1154,19 +1154,24 @@ func (c *Conn) poll(cmd string) error {
 	return c.session.Poll(c.ctx, w, allowExpunge)
 }
 
-// announceMessages reports pending new messages before UID FETCH runs. A UID can
+// announceMessages reports pending changes before UID FETCH or UID STORE. A UID can
 // name a message the client has not been told about, which has no sequence
 // number to put in the response yet (RFC 9051 §7.4.1).
 //
 // Flag changes stay pending until the command has completed: a client would
-// take the FETCH response for one as the answer to its UID FETCH. EXPUNGE is
+// take the FETCH response for one as the answer to its command. EXPUNGE is
 // allowed, since the arguments of a UID command are not sequence numbers.
-func (c *Conn) announceMessages() error {
+func (c *Conn) announceMessages(set imap.NumSet) error {
 	// See poll.
 	if !c.notifySelectedMessageEventsEnabled() {
 		return nil
 	}
-	w := &UpdateWriter{conn: c, allowExpunge: true, holdFetch: true}
+	// For a UID wildcard the client also needs the current last sequence
+	// number, even if the last message was expunged without a new arrival.
+	w := &UpdateWriter{
+		conn: c, allowExpunge: true, holdFetch: true,
+		flushExpunge: set.Dynamic() && !imap.IsSearchRes(set),
+	}
 	return c.session.Poll(c.ctx, w, true)
 }
 
@@ -1404,6 +1409,7 @@ type UpdateWriter struct {
 	conn         *Conn
 	allowExpunge bool
 	holdFetch    bool // see FetchAllowed
+	flushExpunge bool // include trailing expunges before UID commands with *
 
 	// notify is set for writers handed to SessionNotify: expunge delivery is
 	// additionally gated on the command currently in progress (see
@@ -1436,10 +1442,9 @@ func (w *UpdateWriter) ExpungeAllowed() bool {
 // FetchAllowed reports whether unsolicited FETCH responses, such as the ones
 // written by WriteMessageFlags, may be written in the current context.
 //
-// It returns false for the Session.Poll call which precedes UID FETCH. That call
-// is there to announce new messages. A FETCH response written by it would reach
-// the client ahead of the requested data and be mistaken for it, leaving the
-// client with a message without a body. The backend must keep such updates
+// It returns false during a preliminary Session.Poll for UID FETCH or UID
+// STORE. That call announces mailbox size changes. A FETCH response written
+// by it could be mistaken for the requested data. The backend must keep such updates
 // pending: Poll is called again once the command has completed. EXPUNGE updates
 // written meanwhile change the sequence numbers of the ones kept.
 //

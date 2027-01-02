@@ -340,27 +340,35 @@ func (mbox *Mailbox) flagsLocked() []imap.Flag {
 	return l
 }
 
+// Expunge resolves the saved search in this session. The pointer is non-nil
+// even for an empty result: nil would expunge every deleted message.
+func (mbox *MailboxView) Expunge(ctx context.Context, w *imapserver.ExpungeWriter, uids *imap.UIDSet) error {
+	if uids != nil && imap.IsSearchRes(*uids) {
+		uids = &mbox.searchRes // read under the mailbox lock below
+	}
+	return mbox.Mailbox.Expunge(ctx, w, uids)
+}
+
 func (mbox *Mailbox) Expunge(ctx context.Context, w *imapserver.ExpungeWriter, uids *imap.UIDSet) error {
-	expunged := make(map[*message]struct{})
 	mbox.mutex.Lock()
+	defer mbox.mutex.Unlock()
+
+	var targets imap.UIDSet
+	if uids != nil {
+		targets = mbox.staticUIDSet(*uids)
+	}
+	expunged := make(map[*message]struct{})
 	for _, msg := range mbox.l {
-		if uids != nil && !uids.Contains(msg.uid) {
+		if uids != nil && !targets.Contains(msg.uid) {
 			continue
 		}
 		if _, ok := msg.flags[canonicalFlag(imap.FlagDeleted)]; ok {
 			expunged[msg] = struct{}{}
 		}
 	}
-	mbox.mutex.Unlock()
-
-	if len(expunged) == 0 {
-		return nil
+	if len(expunged) > 0 {
+		mbox.expungeLocked(expunged)
 	}
-
-	mbox.mutex.Lock()
-	mbox.expungeLocked(expunged)
-	mbox.mutex.Unlock()
-
 	return nil
 }
 
@@ -529,7 +537,7 @@ func (mbox *MailboxView) Search(ctx context.Context, numKind imapserver.NumKind,
 	mbox.mutex.Lock()
 	defer mbox.mutex.Unlock()
 
-	mbox.staticSearchCriteria(criteria)
+	resolved := mbox.staticSearchCriteria(*criteria)
 	// All messages and nested keys in this command use the same WITHIN
 	// reference time, even if evaluating the search crosses a second.
 	now := time.Now()
@@ -546,7 +554,7 @@ func (mbox *MailboxView) Search(ctx context.Context, numKind imapserver.NumKind,
 	for i, msg := range mbox.l {
 		seqNum := mbox.tracker.EncodeSeqNum(uint32(i) + 1)
 
-		if !msg.search(seqNum, criteria, now) {
+		if !msg.search(seqNum, &resolved, now) {
 			continue
 		}
 
@@ -627,14 +635,14 @@ func (mbox *MailboxView) Sort(ctx context.Context, kind imapserver.NumKind, sort
 	mbox.mutex.Lock()
 	defer mbox.mutex.Unlock()
 
-	mbox.staticSearchCriteria(searchCriteria)
+	resolved := mbox.staticSearchCriteria(*searchCriteria)
 	now := time.Now()
 
 	// 1. Search for messages
 	var matchingMsgs []*message
 	for i, msg := range mbox.l {
 		seqNum := mbox.tracker.EncodeSeqNum(uint32(i) + 1)
-		if msg.search(seqNum, searchCriteria, now) {
+		if msg.search(seqNum, &resolved, now) {
 			matchingMsgs = append(matchingMsgs, msg)
 		}
 	}
@@ -799,7 +807,12 @@ func (ms *memSort) Less(i, j int) bool {
 	return msgI.uid < msgJ.uid // Tie-breaker
 }
 
-func (mbox *MailboxView) staticSearchCriteria(criteria *imap.SearchCriteria) {
+// MULTISEARCH reuses the original criteria for each mailbox. Resolve only
+// the number sets, copying the branches that can contain them.
+func (mbox *MailboxView) staticSearchCriteria(criteria imap.SearchCriteria) imap.SearchCriteria {
+	criteria.UID = slices.Clone(criteria.UID)
+	criteria.Not = slices.Clone(criteria.Not)
+	criteria.Or = slices.Clone(criteria.Or)
 	seqNums := make([]imap.SeqSet, 0, len(criteria.SeqNum))
 	for _, seqSet := range criteria.SeqNum {
 		numSet := mbox.staticNumSet(seqSet)
@@ -817,13 +830,14 @@ func (mbox *MailboxView) staticSearchCriteria(criteria *imap.SearchCriteria) {
 	}
 
 	for i := range criteria.Not {
-		mbox.staticSearchCriteria(&criteria.Not[i])
+		criteria.Not[i] = mbox.staticSearchCriteria(criteria.Not[i])
 	}
 	for i := range criteria.Or {
 		for j := range criteria.Or[i] {
-			mbox.staticSearchCriteria(&criteria.Or[i][j])
+			criteria.Or[i][j] = mbox.staticSearchCriteria(criteria.Or[i][j])
 		}
 	}
+	return criteria
 }
 
 type modifiedMessageData struct {
@@ -991,38 +1005,51 @@ func (mbox *MailboxView) staticNumSet(numSet imap.NumSet) imap.NumSet {
 		return mbox.searchRes
 	}
 
-	switch numSet := numSet.(type) {
+	switch set := numSet.(type) {
 	case imap.SeqSet:
-		// "*" is the largest sequence number the client can name, which is a
-		// property of its view: pending appends are not addressable yet, and
-		// pending expunges still are.
-		max := mbox.tracker.EncodeNumMessages()
-		for i := range numSet {
-			r := &numSet[i]
-			staticNumRange(&r.Start, &r.Stop, max)
+		if !set.Dynamic() {
+			return set
 		}
+		// Pending appends are not addressable yet, and pending expunges
+		// still are. Use the largest number the client can name.
+		last := mbox.tracker.EncodeNumMessages()
+		if last == 0 {
+			return imap.SeqSet(nil)
+		}
+		resolved := make(imap.SeqSet, 0, len(set))
+		for _, r := range set {
+			resolved.AddRange(resolveStar(r.Start, last), resolveStar(r.Stop, last))
+		}
+		return resolved
 	case imap.UIDSet:
-		max := uint32(mbox.uidNext) - 1
-		for i := range numSet {
-			r := &numSet[i]
-			staticNumRange((*uint32)(&r.Start), (*uint32)(&r.Stop), max)
-		}
+		return mbox.staticUIDSet(set)
 	}
-
 	return numSet
 }
 
-func staticNumRange(start, stop *uint32, max uint32) {
-	dyn := false
-	if *start == 0 {
-		*start = max
-		dyn = true
+// staticUIDSet resolves * once under the mailbox lock. The last assigned
+// UID may have been expunged. UIDNEXT itself applies only in an empty
+// mailbox (RFC 9051 §9).
+func (mbox *Mailbox) staticUIDSet(set imap.UIDSet) imap.UIDSet {
+	if !set.Dynamic() {
+		return set
 	}
-	if *stop == 0 {
-		*stop = max
-		dyn = true
+	last := mbox.uidNext
+	if n := len(mbox.l); n != 0 {
+		last = mbox.l[n-1].uid
 	}
-	if dyn && *start > *stop {
-		*start, *stop = *stop, *start
+	// Resolving * can reverse a range or put it before earlier entries
+	// (e.g. 1,99,* with last UID 2). Keep the set sorted for Contains.
+	resolved := make(imap.UIDSet, 0, len(set))
+	for _, r := range set {
+		resolved.AddRange(resolveStar(r.Start, last), resolveStar(r.Stop, last))
 	}
+	return resolved
+}
+
+func resolveStar[T ~uint32](n, last T) T {
+	if n == 0 {
+		return last
+	}
+	return n
 }
