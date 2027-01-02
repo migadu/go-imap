@@ -55,8 +55,8 @@ func ParseListLenient(value string) ([]imap.Address, error) {
 //     with every field empty (Address.IsGroupEnd). An empty group, such as
 //     "undisclosed-recipients:;", is its start and end.
 //
-// Every string is the decoded text. Whoever writes an ENVELOPE encodes it: imapserver's
-// encoder RFC 2047 encodes Name, and ExtractEnvelope does the same to a group's name.
+// Every string is decoded text. When writing an ENVELOPE, imapserver applies RFC 2047
+// encoding to display names and group names.
 //
 // Besides what net/mail accepts, four things RFC 5322 allows and it rejects are parsed:
 // the group syntax itself, which it flattens (an empty group leaves nothing); an obsolete

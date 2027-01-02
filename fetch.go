@@ -137,7 +137,7 @@ func (addr *Address) Addr() string {
 
 // IsGroupStart returns true if this address is a start of group marker.
 //
-// In that case, Mailbox contains the group name phrase.
+// In that case, Mailbox contains the decoded group name phrase.
 func (addr *Address) IsGroupStart() bool {
 	return addr.Host == "" && addr.Mailbox != ""
 }

@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"io"
-	"mime"
 	"strings"
 	"time"
 
@@ -494,14 +493,7 @@ func parseAddressList(mh mail.Header, k string) []imap.Address {
 		if err != nil {
 			continue
 		}
-		for _, entry := range entries {
-			if entry.IsGroupStart() {
-				// Like addr-name, which the encoder Q-encodes, a non-ASCII name goes
-				// out RFC 2047 encoded.
-				entry.Mailbox = mime.QEncoding.Encode("utf-8", entry.Mailbox)
-			}
-			l = append(l, entry)
-		}
+		l = append(l, entries...)
 	}
 	return l
 }

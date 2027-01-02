@@ -2,6 +2,7 @@ package imapserver
 
 import (
 	"bytes"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"math"
@@ -943,12 +944,42 @@ func writeAddressList(enc *imapwire.Encoder, l []imap.Address) {
 		enc.SP()
 		writeNString(enc, addr.Route)
 		enc.SP()
-		writeNString(enc, addr.Mailbox)
+		if addr.IsGroupStart() {
+			writeNString(enc, encodeGroupName(addr.Mailbox))
+		} else {
+			writeNString(enc, addr.Mailbox)
+		}
 		enc.SP()
 		writeNString(enc, addr.Host)
 		enc.Special(')')
 	}
 	enc.Special(')')
+}
+
+// encodeGroupName encodes the decoded group phrase in addr-mailbox.
+func encodeGroupName(name string) string {
+	encoded := mime.QEncoding.Encode("utf-8", name)
+	if encoded != name || !strings.Contains(name, "=?") {
+		return encoded
+	}
+
+	// Go's MIME encoders leave printable ASCII alone. A quoted literal
+	// such as "=?utf-8?q?literal?=" would then be decoded a second time
+	// by the client. Wrap the entire name to preserve spaces between words.
+	// 45 ASCII bytes produce 60 base64 characters, within RFC 2047's
+	// 75-character limit including the charset and delimiters.
+	var buf []byte
+	for len(name) > 0 {
+		if len(buf) > 0 {
+			buf = append(buf, ' ')
+		}
+		n := min(45, len(name))
+		buf = append(buf, "=?utf-8?b?"...)
+		buf = base64.StdEncoding.AppendEncode(buf, []byte(name[:n]))
+		buf = append(buf, "?="...)
+		name = name[n:]
+	}
+	return string(buf)
 }
 
 func writeNString(enc *imapwire.Encoder, s string) {
