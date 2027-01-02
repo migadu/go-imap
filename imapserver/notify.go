@@ -234,10 +234,10 @@ func (c *Conn) handleNotify(tag string, dec *imapwire.Decoder) error {
 	// the same treatment (it is not one of the commands that forbid expunges).
 	// The filter is installed first, so that nothing which arrives after this
 	// sync point escapes it.
-	if err := c.poll("NOTIFY"); err != nil {
+	enc, err := c.pollForTaggedOK("NOTIFY")
+	if err != nil {
 		return err
 	}
-	enc := newResponseEncoder(c)
 	defer enc.end()
 	okResp := &imap.StatusResponse{
 		Type: imap.StatusResponseTypeOK,

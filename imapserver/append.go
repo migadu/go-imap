@@ -136,9 +136,6 @@ func (c *Conn) handleAppend(tag string, dec *imapwire.Decoder) error {
 	if appendErr != nil {
 		return appendErr
 	}
-	if err := c.poll("APPEND"); err != nil {
-		return err
-	}
 	return c.writeAppendOK(tag, data)
 }
 
@@ -228,8 +225,12 @@ func readAppendEnd(dec *imapwire.Decoder, utf8 bool) error {
 	return nil
 }
 
+// writeAppendOK runs the sync point of APPEND and writes its tagged OK.
 func (c *Conn) writeAppendOK(tag string, data *imap.AppendData) error {
-	enc := newResponseEncoder(c)
+	enc, err := c.pollForTaggedOK("APPEND")
+	if err != nil {
+		return err
+	}
 	defer enc.end()
 	if err := enc.prepareTaggedResponse(tag, &imap.StatusResponse{Type: imap.StatusResponseTypeOK}, true, false); err != nil {
 		return err
